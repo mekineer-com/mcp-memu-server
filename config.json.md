@@ -152,7 +152,7 @@ completed calibration on new Gemini-era `memorize()` output; no such output exis
 | `apimw_cadence` | `5` | Eligible turn cadence for APImw. |
 | `apimw_memory_count` | `20` | Number of retrieved memories offered to APImw. |
 | `apimw_random_count` | `5` | Additional random memories offered to APImw. |
-| `mental_health_query` | `false` | Shared Mental Health Addon setting for ST and WhatsApp. Include the configured mental-health retrieval angle when enabled. |
+| `mental_health_query` | `false` | Mental Health Addon default for requests that do not send their own choice, such as WhatsApp; SillyTavern sends its per-Soul setting with each request. Include the configured mental-health retrieval angle when enabled. |
 
 The engine currently ranks memory items with fixed weights `0.5` similarity, `0.3` recency,
 and `0.2` importance. `recency_decay_days` and lower-level retrieval settings are memU request
@@ -185,7 +185,7 @@ ingress. Gemini credentials and constrained provider session tokens remain requi
 | --- | --- | --- |
 | `public_base_url` | `""` | OpenAlma URL reachable over the trusted private connection, used by launcher/distribution integration. |
 | `gemini_api_key` | `""` | Gemini Live credential used to mint constrained session tokens. |
-| `model` | current Gemini native-audio preview model | Gemini Live model. |
+| `model` | `"gemini-3.8-live"` | Gemini Live model. |
 | `voice` | `"Kore"` | Gemini Live output voice. |
 | `session_warning_seconds` | `0` | Client warning lead time before a session limit; `0` disables the warning. |
 
