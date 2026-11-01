@@ -4536,7 +4536,6 @@ def _turn_state_write(
         if not _TURN_PRESERVE_UNDO.get():
             updates["undo_snapshot"] = {
                 "turn_id": str(uuid.uuid4()),
-                "memory_cache": current_memory_cache,
                 "memory_cache_entry": next_memory_cache[-1] if cache_entry else None,
                 "annulled_intentions": annulled_intentions,
                 "annulment_memory_ids": list(annulment_memory_ids or []),
@@ -5012,7 +5011,6 @@ async def conversation_turn_undo(
         current_intentions = _validate_intentions(conversation_state.get("intentions_active"))
         current_memory_cache = _normalize_memory_cache_impl(conversation_state.get("memory_cache"))
         restored_memory_cache = _restore_memory_cache_after_undo(
-            undo_snapshot.get("memory_cache") or [],
             current_memory_cache,
             undo_snapshot.get("memory_cache_entry"),
         )

@@ -646,7 +646,7 @@ async def test_turn_undo_restores_state_before_best_effort_reflection_cleanup(
         lambda *_a, **_k: (
             {
                 "undo_snapshot": snapshot,
-                "memory_cache": ["turn", "later"],
+                "memory_cache": ["before", "turn", "later"],
                 "intentions_active": [{"id": "newer", "text": "Newer intention"}],
             },
             None,
@@ -802,6 +802,7 @@ async def test_native_turn_metadata_matches_published_snapshot_without_tagging_p
         return
     turn_id = metadata["turn_id"]
     assert main.uuid.UUID(turn_id).version == 4 and state["undo_snapshot"]["turn_id"] == turn_id
+    assert "memory_cache" not in state["undo_snapshot"]
     assert turn_id != payload["trace_id"]
     second = await main.conversation_turn(cid, payload)
     second_id = second["generation_metadata"]["turn_id"]
@@ -2713,6 +2714,33 @@ async def test_shutdown_waits_for_tracked_background_tasks(monkeypatch: pytest.M
     await asyncio.sleep(0)
     assert signals == [main.signal.SIGINT]
     main._BACKGROUND_TASKS.discard(task)
+
+
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+async def test_cross_conversation_undo_does_not_resurrect_cache(monkeypatch, order):
+    cache = ["p", "q", "A", "B"]
+    snapshots = {
+        "a": {"turn_id": "turn-a", "memory_cache": ["p", "q"], "memory_cache_entry": "A"},
+        "b": {"turn_id": "turn-b", "memory_cache": ["p", "q", "A"], "memory_cache_entry": "B"},
+    }
+    lock = asyncio.Lock()
+    monkeypatch.setattr(main, "_get_memorize_lock", lambda _key: lock)
+    monkeypatch.setattr(main, "_memorize_lock_key", lambda *_args: "fictional")
+    monkeypatch.setattr(main, "_load_turn_state_and_soul_card", lambda cid, **_kwargs: ({
+        "undo_snapshot": snapshots[cid], "memory_cache": list(cache), "intentions_active": [],
+    }, None, None))
+    def save(cid, **kwargs):
+        cache[:] = kwargs["updates"]["memory_cache"]
+        snapshots[cid] = kwargs["updates"]["undo_snapshot"]
+        return {}, None
+    monkeypatch.setattr(main, "_write_conversation_state", save)
+    for cid in order:
+        result = await main.conversation_turn_undo(cid, {
+            "user": {"user_id": "TestOwner", "soul_id": "TestSoul"}, "turn_id": f"turn-{cid}",
+        })
+        assert result["status"] == "restored"
+    assert cache == ["p", "q"]
+    assert snapshots == {"a": None, "b": None}
 
 
 def test_current_whatsapp_history_uses_configured_web_source_and_filters_current(

@@ -1,6 +1,7 @@
 import pytest
 
 from app.services.intention_state import (
+    append_memory_cache_entry,
     merge_consolidated_intentions,
     normalize_memory_cache,
     remove_intentions,
@@ -110,12 +111,65 @@ def test_normalize_memory_cache_caps_size_and_entry_length():
     assert all(len(entry) == 600 for entry in cache)
 
 
-def test_cache_undo_preserves_later_entries_and_restores_the_right_eviction():
-    before = ["a", "b", "c", "d", "e", "f", "g"]
+def test_cache_undo_preserves_later_entries_without_restoring_evictions():
     after_turn = ["b", "c", "d", "e", "f", "g", "turn"]
     after_wake = ["c", "d", "e", "f", "g", "turn", "wake"]
 
-    assert restore_memory_cache_after_undo(before, after_wake, "turn") == [
-        "b", "c", "d", "e", "f", "g", "wake"
+    assert restore_memory_cache_after_undo(after_wake, "turn") == [
+        "c", "d", "e", "f", "g", "wake"
     ]
-    assert restore_memory_cache_after_undo(before, after_turn, "turn") == before
+    assert restore_memory_cache_after_undo(after_turn, "turn") == ["b", "c", "d", "e", "f", "g"]
+
+
+@pytest.mark.parametrize("before", [[], ["p", "q"], ["p", "p"]])
+@pytest.mark.parametrize("undo_order", [("A", "B"), ("B", "A")])
+@pytest.mark.parametrize("later", [[], ["wake"]])
+def test_cache_undos_compose_without_replaying_stale_snapshots(before, undo_order, later):
+    current = append_memory_cache_entry(append_memory_cache_entry(before, "A"), "B") + later
+    remaining = ["A", "B"]
+
+    for entry in undo_order:
+        current = restore_memory_cache_after_undo(current, entry)
+        remaining.remove(entry)
+        assert current == before + remaining + later
+
+
+@pytest.mark.parametrize("undo_order", [("A", "B"), ("B", "A")])
+def test_cache_undos_do_not_guess_evicted_history_after_another_undo(undo_order):
+    before = ["a", "b", "c", "d", "e", "f", "g"]
+    current = append_memory_cache_entry(append_memory_cache_entry(before, "A"), "B")
+
+    first, second = undo_order
+    current = restore_memory_cache_after_undo(current, first)
+    assert current == before[2:] + [second]
+    current = restore_memory_cache_after_undo(current, second)
+    assert current == before[2:]
+
+
+@pytest.mark.parametrize("current,entry,expected", [
+    (["turn", "later"], "turn", ["later"]),
+    (["later", "later"], "turn", ["later", "later"]),
+    (["before", "later"], None, ["before", "later"]),
+    (["before", "later"], " ", ["before", "later"]),
+    (["p", "turn", "wake", "turn"], "turn", ["p", "turn", "wake", "turn"]),
+    (["turn", "turn"], "turn", ["turn", "turn"]),
+    (["p", "p", "turn", "wake", "wake"], "turn", ["p", "p", "wake", "wake"]),
+    (["q", "turn", "1", "2", "3", "4", "5"], "turn", ["q", "1", "2", "3", "4", "5"]),
+])
+def test_cache_undo_preserves_absent_and_ambiguous_thoughts(current, entry, expected):
+    assert restore_memory_cache_after_undo(current, entry) == expected
+
+
+@pytest.mark.parametrize("before", [
+    ["a", "b"],
+    ["a", "b", "c", "d", "e", "f", "g"],
+    ["a", "a", "b", "c", "d", "e", "f"],
+])
+@pytest.mark.parametrize("later_count", range(8))
+def test_cache_undo_matches_capped_append_history(before, later_count):
+    current = append_memory_cache_entry(before, "turn")
+    for index in range(later_count):
+        entry = f"wake-{index}"
+        current = append_memory_cache_entry(current, entry)
+
+    assert restore_memory_cache_after_undo(current, "turn") == [item for item in current if item != "turn"]
