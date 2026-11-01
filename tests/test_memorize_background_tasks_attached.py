@@ -242,6 +242,7 @@ async def test_saved_memory_uses_canonical_operation_without_dropping_policy(mon
 @pytest.mark.parametrize("cid", ["integrity:consolidation-settings", "atomic:consolidation-settings"])
 def test_saved_consolidation_uses_canonical_operation(monkeypatch, cid):
     payload = _make_stub_payload("TestOwner", "TestSoul", cid)
+    main_module._write_conversation_state(cid, user_id="TestOwner", soul_id="TestSoul", updates={})
     payload["claude_code"] = False
     captured = []
     service = object()

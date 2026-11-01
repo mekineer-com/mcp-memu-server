@@ -3201,6 +3201,16 @@ def _consolidation_request_context(
         raise HTTPException(status_code=400, detail="user_id and soul_id required")
     if _memorize_lock_key(uid, soul_id) in _FORCED_MEMORIZE_INFLIGHT:
         raise HTTPException(status_code=409, detail="Memory work is running")
+    db_path = _sqlite_current_path(uid, soul_id)
+    if db_path is None or not db_path.exists():
+        raise HTTPException(status_code=404, detail="conversation database not found")
+    con = _sqlite_connect(db_path, mode="ro")
+    try:
+        con.row_factory = sqlite3.Row
+        if _conversation_state_row(con, cid, user_id=uid, soul_id=soul_id) is None:
+            raise HTTPException(status_code=404, detail="conversation state not found")
+    finally:
+        con.close()
     safe["user"] = {"user_id": uid, "soul_id": soul_id, "conversation_id": cid}
     safe["conversation_id"] = cid
     return cid, safe, uid, soul_id, _get_service_from_payload(

@@ -2444,29 +2444,31 @@ async def test_consolidation_pipeline_cancel_releases_claim(
 async def test_force_consolidation_validation_failure_does_not_record_or_seed_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    recorded = []
-
-    async def invalid_request(**_kwargs):
-        assert _kwargs["running"] is main._CONSOLIDATION_RUNNING
-        assert _kwargs["load_cross_tail_for_ai"] is main._load_cross_tail_for_ai
-        assert _kwargs["format_all_chat_history_for_ai"] is main._format_all_chat_history_for_ai
-        raise HTTPException(status_code=404, detail="conversation state not found")
-
+    scope = {"user_id": "Fictional User", "soul_id": "Fictional Soul"}
+    payload = {"user": scope}
+    main._write_conversation_state("known-chat", **scope, updates={"digest_cursor": 0})
     monkeypatch.setattr(main, "_get_service_from_payload", lambda _payload, **_kwargs: object())
-    monkeypatch.setattr(main, "_run_consolidation_pipeline_once", invalid_request)
-    monkeypatch.setattr(
-        consolidation,
-        "_record_consolidation_failure",
-        lambda **kwargs: recorded.append(kwargs),
-    )
+    assert main._soul_activity_pause(**scope) is None
+    before = main._paid_work_state(**scope)
 
     with pytest.raises(HTTPException, match="conversation state not found"):
-        await main.force_consolidation(
-            "mistyped-conversation",
-            {"user": {"user_id": "User", "soul_id": "MissingSoul"}},
-        )
+        await main.force_consolidation("mistyped-conversation", payload)
 
-    assert recorded == []
+    assert main._paid_work_state(**scope) == before
+    assert main._soul_activity_pause(**scope) is None
+    con = main._sqlite_connect(main._sqlite_current_path(**scope), mode="ro")
+    try:
+        assert con.execute("SELECT conversation_id FROM conversations").fetchall() == [("known-chat",)]
+    finally:
+        con.close()
+    assert (await main.force_consolidation("known-chat", payload))["reason"] == "no_pending_segments"
+
+    # A real pending-history failure must still pause the Soul for explicit Retry.
+    main._write_conversation_state("known-chat", **scope, updates={"pending_segment_ids": ["known-chat:0-1"]})
+    with pytest.raises(HTTPException, match="conversation resource not found"):
+        await main.force_consolidation("known-chat", payload)
+    assert main._soul_activity_pause(**scope) is not None
+    assert "conversation resource not found" in main._paid_work_state(**scope)["last_consolidation_error"]
 
 
 @pytest.mark.asyncio
