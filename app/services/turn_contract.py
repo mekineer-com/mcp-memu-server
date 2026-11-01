@@ -388,7 +388,6 @@ def _render_retrieve(
                 category_lines.append(f"[{category_name}]")
 
     item_rows: list[tuple[dict[str, Any], str, str, str]] = []
-    seen_items: set[str] = set()
     items = result.get("items")
     if isinstance(items, list):
         for item in items:
@@ -398,11 +397,6 @@ def _render_retrieve(
             summary = _text(item.get("summary"))
             if not summary:
                 continue
-            speaker_key = _norm_text(_text(item.get("speaker_id")))
-            summary_key = f"{_norm_text(summary)}|{speaker_key}"
-            if not summary_key or summary_key in seen_items:
-                continue
-            seen_items.add(summary_key)
             item_terms.add(_norm_text(summary))
             item_rows.append((item, memory_type, _format_item_suffix(item, now=now), summary))
 
@@ -487,7 +481,6 @@ def format_category_summary_line(category_name: str, category_summary: str) -> s
 
 def _render_all_categories_summary(
     all_categories_summary: str | None,
-    protected_terms: set[str],
 ) -> tuple[str, set[str]]:
     raw = _text(all_categories_summary)
     if not raw:
@@ -495,7 +488,6 @@ def _render_all_categories_summary(
 
     kept: list[str] = []
     terms: set[str] = set()
-    seen: set[str] = set()
     for line in raw.splitlines():
         text = _text(line)
         if not text:
@@ -505,9 +497,6 @@ def _render_all_categories_summary(
         key = summary_key or line_key
         if not key:
             continue
-        if key in protected_terms or key in seen:
-            continue
-        seen.add(key)
         terms.add(key)
         if line_key and line_key != key:
             terms.add(line_key)
@@ -596,7 +585,6 @@ def build_turn_context_block(
         item_terms = set()
     rendered_all_categories, all_categories_terms = _render_all_categories_summary(
         all_categories_summary,
-        item_terms,
     )
     blocked_terms = item_terms | all_categories_terms
 

@@ -17,6 +17,7 @@ from app.services.turn_contract import (
     parse_turn_contract,
     resolve_current_chat_heading,
     render_anchor_context,
+    render_retrieve_context,
 )
 
 
@@ -788,6 +789,42 @@ def test_build_turn_prompt_renders_superseded_suffix() -> None:
         now=datetime(2026, 4, 8, 12, 0, tzinfo=timezone.utc),
     )
     assert "[profile] (3 weeks ago, superseded Monday) I used to believe X" in prompt
+
+
+@pytest.mark.parametrize("recall", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_retrieved_events_keep_distinct_dates_despite_equal_text(recall, reverse) -> None:
+    now = datetime(2026, 11, 1, 12, tzinfo=timezone.utc)
+    summary = "I visited the fictional garden."
+    items = [
+        {"id": "event-one", "memory_type": "episode", "summary": summary,
+         "speaker_id": "entity:fictional-speaker", "happened_at": "2026-10-28T12:00:00Z"},
+        {"id": "event-two", "memory_type": "episode", "summary": summary,
+         "speaker_id": "entity:fictional-speaker", "happened_at": "2026-10-31T12:00:00Z"},
+    ]
+    if reverse:
+        items.reverse()
+    result = {"items": items}
+    prompt = render_retrieve_context(result, now=now) if recall else build_turn_prompt(
+        user_message="How often did I visit?", history=[], prior_context=None,
+        retrieve_rag=result, all_categories_summary=None, memory_cache=[], intentions_active=[], now=now,
+    )
+    assert prompt.count(summary) == 2
+    for item in items:
+        label = format_relative_time_label(item["happened_at"], now=now)
+        assert f"({label}) {summary}" in prompt
+
+
+def test_dossier_index_keeps_names_with_equal_or_retrieved_descriptions() -> None:
+    description = "A fictional place to spend time."
+    prompt = build_turn_prompt(
+        user_message="What places do I know?", history=[], prior_context=None,
+        retrieve_rag={"items": [{"id": "fact-one", "summary": description, "memory_type": "knowledge"}]},
+        all_categories_summary=f"- Garden: {description}\n- Workshop: {description}",
+        memory_cache=[], intentions_active=[],
+    )
+    assert f"- Garden: {description}" in prompt
+    assert f"- Workshop: {description}" in prompt
 
 
 def test_build_turn_prompt_renders_memories_without_speaker_tags() -> None:
