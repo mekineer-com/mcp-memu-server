@@ -204,7 +204,15 @@ def _degrade_live_whatsapp_history_after_filter_error(
 def _source_id_matches_external(source_id: Any, external_message_id: Any) -> bool:
     source = str(source_id or "").strip()
     external = str(external_message_id or "").strip()
-    return bool(source and external and (source == external or external in source))
+    if not source or not external:
+        return False
+    if source == external:
+        return True
+    parts = source.split("_")
+    # wwebjs serializes from-me, chat, message ID, then an optional participant.
+    if len(parts) in (3, 4) and parts[0] in {"true", "false"}:
+        return parts[2] == external
+    return _conversation_sources._source_id_matches_any(source, {external})
 
 
 def _filter_external_message_from_history(

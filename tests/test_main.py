@@ -2743,9 +2743,11 @@ async def test_cross_conversation_undo_does_not_resurrect_cache(monkeypatch, ord
     assert snapshots == {"a": None, "b": None}
 
 
+@pytest.mark.parametrize("external_id", [None, "", " ", 0, "CURRENT", " CURRENT ", "true_chat_CURRENT_me", 1, " 1 "])
 def test_current_whatsapp_history_uses_configured_web_source_and_filters_current(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    external_id,
 ) -> None:
     monkeypatch.setattr(
         main,
@@ -2759,24 +2761,35 @@ def test_current_whatsapp_history_uses_configured_web_source_and_filters_current
     )
 
     captured: dict[str, Any] = {}
+    source_rows = [
+        {"source_message_id": source_id, "role": "user", "content": source_id}
+        for source_id in (
+            "before", "true_chat_CURRENT_me", "false_chat_CURRENT", "CURRENT",
+            "chat_CURRENT", "chat-CURRENT", "chat:CURRENT",
+            "true_CURRENT_OTHER_me", "false_chat_OTHER_CURRENT", "true_chat_CURRENT0_me",
+            "prefixCURRENT", "prefix_CURRENT_tail", "10", "1", "chat_1",
+        )
+    ]
 
     def _fake_web_tail(**kwargs):
         captured.update(kwargs)
-        return [
-            {"source_message_id": "before", "role": "user", "content": "before"},
-            {"source_message_id": "true_chat_CURRENT_me", "role": "user", "content": "current"},
-        ]
+        return source_rows
 
     monkeypatch.setattr(main._conversation_sources, "load_whatsapp_web_source_tail", _fake_web_tail)
 
     rows = main._load_current_whatsapp_history_from_source(
-        "whatsapp:dm:15133278228",
-        "Siri",
+        "whatsapp:dm:fictional@lid",
+        "TestSoul",
         active_since=1780160400.0,
-        external_message_id="CURRENT",
+        external_message_id=external_id,
     )
 
-    assert [row["content"] for row in rows or []] == ["before"]
+    external = str(external_id or "").strip()
+    removed = {
+        "CURRENT": {"true_chat_CURRENT_me", "false_chat_CURRENT", "CURRENT", "chat_CURRENT", "chat-CURRENT", "chat:CURRENT"},
+        "1": {"1", "chat_1"},
+    }.get(external, {external})
+    assert rows == [row for row in source_rows if row["source_message_id"] not in removed]
     assert captured["since_cursor"] == -1
     assert captured["recent_fallback_messages"] == 0
     assert captured["min_timestamp"] == 1780160400.0
@@ -6078,22 +6091,27 @@ def test_live_background_source_failure_honors_memorize_boundary(monkeypatch, so
 async def test_apimw_removes_current_external_message_after_background_reload(monkeypatch):
     monkeypatch.setattr(main, "_apimw_cadence_due", lambda *_a: True)
     monkeypatch.setattr(main, "_mark_apimw_inflight", lambda *_a: True)
+    monkeypatch.setattr(main, "_get_service_from_payload", lambda *_a, **_kw: AnchorService())
     state = {"memorize_chat": False, "rolling_summary_cursor_id": 2,
         "rolling_summary_cursor_source_message_id": None, "rolling_summary_cursor_ts": None, "import_state": None,
         "last_memorize_at": None}
     monkeypatch.setattr(main, "_load_turn_state_and_soul_card", lambda *_a, **_kw: (state, None, None))
     monkeypatch.setattr(main, "_load_background_rollup_tail", lambda **kw: [
-        {"content": "Older tail", "source_message_id": "older-id", "source_conversation_index": 3},
-        {"content": "Current locator", "source_message_id": "current-id", "source_conversation_index": 4}])
+        {"content": "Older tail", "source_message_id": "10", "source_conversation_index": 3},
+        {"content": "Current locator", "source_message_id": "1", "source_conversation_index": 4},
+        {"content": "Current locator", "source_message_id": "chat_1", "source_conversation_index": 5},
+        {"content": "Earlier group input", "source_message_id": "true_chat_10_1", "source_conversation_index": 6},
+        {"content": "Earlier chat input", "source_message_id": "false_1_10_me", "source_conversation_index": 7},
+        {"content": "Current locator", "source_message_id": "true_chat_1_me", "source_conversation_index": 8}])
     captured = []
     async def apimw(*args, **kwargs):
         captured.extend(kwargs["current_history"])
     monkeypatch.setattr(main, "_run_apimw", apimw)
     before = set(main._BACKGROUND_TASKS)
     assert main._turn_launch_apimw("replika:background-apimw", "TestOwner", "TestSoul",
-        {"external_message_id": "current-id", "message": "Current locator", "is_live_turn": True}, []) == "started"
+        {"external_message_id": "1", "message": "Current locator", "is_live_turn": True}, []) == "started"
     await asyncio.gather(*(main._BACKGROUND_TASKS - before))
-    assert [row["source_message_id"] for row in captured] == ["older-id"]
+    assert [row["source_message_id"] for row in captured] == ["10", "true_chat_10_1", "false_1_10_me"]
 
 
 @pytest.mark.asyncio
