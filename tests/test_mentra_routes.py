@@ -4006,6 +4006,12 @@ def test_interrupted_photo_filing_recovers_on_rediscovery(
     response.raise_for_status()
     assert restored["image_memorize"] == []
     mentra_routes._leases.clear()
+    restored["pause_reason"] = "Memorize failed. Retry in OpenAlma launcher."
+    paused = restarted.post("/integration/mentra/session/start", json=START)
+    assert paused.status_code == 409 and paused.json()["detail"]["code"] == "soul_paused"
+    assert restored["image_memorize"] == []
+    assert json.loads(record_path.read_text())["status"] in {"queued", "running"}
+    restored.pop("pause_reason")
     restarted.post("/integration/mentra/session/start", json=START).raise_for_status()
     assert len(restored["image_memorize"]) == 1
     assert len(restored["image_resources"]) == 1
@@ -4013,6 +4019,60 @@ def test_interrupted_photo_filing_recovers_on_rediscovery(
     assert json.loads(record_path.read_text())["status"] == "complete"
     restarted.get("/integration/mentra/status", params=scope).raise_for_status()
     assert len(restored["image_memorize"]) == 1
+
+
+@pytest.mark.parametrize("drain", [False, True])
+def test_queued_photo_waits_for_pause_clear_without_blocking_shutdown(monkeypatch, tmp_path, drain):
+    draining = False
+    client, calls, _ = _session_app(monkeypatch, tmp_path, is_draining=lambda: draining)
+    scope, _ = _file_test_photo(client)
+    path, = (tmp_path / "resources" / "mentra_media").glob("*/*.filing.json")
+    record = json.loads(path.read_text())
+    record["status"] = "failed"
+    path.write_text(json.dumps(record))
+    calls["image_resources"].clear()
+    calls["pause_reason"] = "Memorize failed. Retry in OpenAlma launcher."
+    error_key = (scope["user_id"], scope["soul_id"], "earlier-sitting")
+    mentra_routes._image_finalize_errors[error_key] = {record["media_ref"]}
+
+    async def run():
+        nonlocal draining
+        waiting, release = asyncio.Event(), asyncio.Event()
+        sleep = asyncio.sleep
+
+        async def wait(delay):
+            if delay == 1:
+                waiting.set()
+                await release.wait()
+            else:
+                await sleep(delay)
+
+        monkeypatch.setattr(mentra_routes.asyncio, "sleep", wait)
+        async with AsyncClient(transport=ASGITransport(app=client.app), base_url="http://test") as http:
+            (await http.post("/integration/mentra/photos/durable-photo/retry", json=scope)).raise_for_status()
+            task, = calls["background_tasks"]
+            try:
+                await asyncio.wait_for(waiting.wait(), 1)
+                assert len(calls["image_memorize"]) == 1
+                assert json.loads(path.read_text())["status"] == "queued"
+                if drain:
+                    draining = True
+                else:
+                    calls.pop("pause_reason")  # Successful launcher Retry clears this predicate.
+                release.set()
+                await asyncio.wait_for(asyncio.shield(task), 1)
+                await sleep(0)
+                assert len(calls["image_memorize"]) == (1 if drain else 2)
+                assert json.loads(path.read_text())["status"] == ("queued" if drain else "complete")
+                assert not calls["background_tasks"] and not mentra_routes._image_finalize_tasks
+                assert not calls["background_errors"]
+                assert (error_key in mentra_routes._image_finalize_errors) is drain
+            finally:
+                release.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
 
 
 def test_failed_photo_discard_is_scoped_and_does_not_delete_original(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

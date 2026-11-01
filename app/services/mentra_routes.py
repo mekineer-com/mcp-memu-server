@@ -2062,8 +2062,16 @@ def register_mentra_routes(
             if predecessors:
                 await asyncio.shield(asyncio.gather(*predecessors, return_exceptions=True))
             marker = memorize_lock_key(body.user_id, body.soul_id)
-            while marker in memorize_inflight or (body.user_id, body.soul_id) in consolidation_running:
-                await asyncio.sleep(0.05)
+            while True:
+                if is_draining():
+                    return  # Leave the queued receipt for recovery; no paid call has started.
+                if marker in memorize_inflight or (body.user_id, body.soul_id) in consolidation_running:
+                    await asyncio.sleep(0.05)
+                elif get_activity_pause(body.user_id, body.soul_id):
+                    # Check durable pause only after claims clear, and avoid tight DB polling.
+                    await asyncio.sleep(1)
+                else:
+                    break
             # Check and reserve without yielding; never hold the reply lock over providers.
             memorize_inflight[marker] = None
             try:
@@ -2119,7 +2127,8 @@ def register_mentra_routes(
                         detail=type(exc).__name__,
                     )
             else:
-                _clear_image_finalize_errors(body.user_id, body.soul_id, media_ref)
+                if record["status"] == "complete":
+                    _clear_image_finalize_errors(body.user_id, body.soul_id, media_ref)
 
         task.add_done_callback(finish)
         return {"ok": True, "durable": True, "queued": True, "duplicate": False}
