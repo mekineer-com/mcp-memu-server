@@ -25,8 +25,7 @@ Part of the memU local stack — unofficial fork based on [memU v1.4.0](https://
 # 1. Copy the minimal example config
 cp config.example.json config.json
 
-# 2. Edit config.json — at minimum:
-#    llm.api_key, storage.metadata_store.dsn, memu.path
+# 2. Edit config.json using the Config section below
 
 # 3. Install deps
 python3.12 -m venv .venv
@@ -44,7 +43,7 @@ The server runs on `http://127.0.0.1:8099` by default.
 
 ## Config (`config.json`)
 
-At minimum, set `llm.api_key`, `llm.chat_model`, `llm.embedding`, the storage paths, and `memu.path`. `config.example.json` is an installable minimal configuration; [`config.json.md`](config.json.md) documents every setting and default. Relative paths are resolved from the `mcp-memu-server/` directory.
+At minimum, set `llm.api_key`, `llm.chat_model`, `llm.context_window_tokens`, `llm.embedding`, the storage paths, and `memu.path`. `config.example.json` is an installable minimal configuration; [`config.json.md`](config.json.md) documents every setting and default, including Claude Code mode. Relative paths are resolved from the `mcp-memu-server/` directory.
 
 ---
 
