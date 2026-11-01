@@ -1641,6 +1641,56 @@ def test_pause_blocks_new_sitting_but_keeps_lease_renewal_heartbeat_and_end(monk
     assert client.post(f"/integration/mentra/session/{session_id}/end", json=scope).status_code == 200
 
 
+@pytest.mark.parametrize("action", ["replace", "start_expired", "start_expires_during_mint", "heartbeat_expired", "token_expires_during_mint", "end_expired", "stale_end_expired", "failed_replace"])
+def test_retired_lease_clears_only_its_transient_errors(monkeypatch, tmp_path, action):
+    client, _, _ = _session_app(monkeypatch, tmp_path)
+    sitting_id = client.post("/integration/mentra/session/start", json=START).json()["session_id"]
+    key = (START["user_id"], START["soul_id"], sitting_id)
+    other_key = (START["user_id"], "Another Fictional Soul", "other-sitting")
+    for scope in (key, other_key):
+        mentra_routes._transcript_conflicts[scope] = 3
+        mentra_routes._image_finalize_errors[scope] = {"fictional-media"}
+
+    def expire():
+        lease = mentra_routes._leases[START["soul_id"]]
+        mentra_routes._leases[START["soul_id"]] = lease._replace(expires_at=0)
+
+    async def mint(**_kwargs):
+        if action == "failed_replace":
+            raise RuntimeError("Fictional token failure")
+        expire()
+        return "fictional-token"
+
+    if action.endswith("_expired"):
+        expire()
+    if action.endswith("_during_mint") or action == "failed_replace":
+        monkeypatch.setattr(mentra_routes, "_mint_gemini_token", mint)
+    if "end" in action:
+        requested_id = "stale-sitting" if action.startswith("stale") else sitting_id
+        response = client.post(f"/integration/mentra/session/{requested_id}/end", json={
+            "user_id": START["user_id"], "soul_id": START["soul_id"],
+        })
+        assert response.status_code == 200
+    elif action.startswith("heartbeat") or action.startswith("token"):
+        endpoint = "heartbeat" if action.startswith("heartbeat") else "token"
+        response = client.post(f"/integration/mentra/session/{sitting_id}/{endpoint}", json={
+            "user_id": START["user_id"], "soul_id": START["soul_id"],
+        })
+        assert response.status_code == 404
+    else:
+        response = client.post("/integration/mentra/session/start", json=START)
+        assert response.status_code == (502 if action == "failed_replace" else 200)
+    if action == "failed_replace":
+        assert mentra_routes._leases[START["soul_id"]].sitting_id == sitting_id
+        assert key in mentra_routes._transcript_conflicts
+        assert key in mentra_routes._image_finalize_errors
+    else:
+        assert key not in mentra_routes._transcript_conflicts
+        assert key not in mentra_routes._image_finalize_errors
+    assert mentra_routes._transcript_conflicts[other_key] == 3
+    assert mentra_routes._image_finalize_errors[other_key] == {"fictional-media"}
+
+
 def test_lease_resume_heartbeat_and_end_are_scoped(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -629,9 +629,9 @@ async def _require_active_lease(
     *, soul_id: str, user_id: str, sitting_id: str, renew: bool = False
 ) -> _Lease:
     async with _lease_lock:
+        _expire_leases(time.monotonic())
         active = _leases.get(soul_id)
-        if not active or active.expires_at <= time.monotonic():
-            _leases.pop(soul_id, None)
+        if not active:
             raise HTTPException(status_code=404, detail="Mentra session not found")
         if active.sitting_id != sitting_id or active.user_id != user_id:
             raise HTTPException(status_code=404, detail="Mentra session not found")
@@ -1395,10 +1395,8 @@ def register_mentra_routes(
         async with _lease_lock:
             if is_draining():
                 reject_start(503, "memU Server is stopping; start Iris after restarting it")
+            _expire_leases(time.monotonic())
             active = _leases.get(lease_key)
-            if active and active.expires_at <= time.monotonic():
-                _leases.pop(lease_key, None)
-                active = None
             if active and (
                 active.device_session_id != body.device_session_id
                 or active.user_id != body.user_id
@@ -1494,10 +1492,8 @@ def register_mentra_routes(
                 if next_sequence != context_next_sequence:
                     raise HTTPException(status_code=409, detail={"code": _HISTORY_CHANGED_CODE})
                 async with _lease_lock:
+                    _expire_leases(time.monotonic())
                     active = _leases.get(lease_key)
-                    if active and active.expires_at <= time.monotonic():
-                        _leases.pop(lease_key, None)
-                        active = None
                     if active and (
                         active.device_session_id != body.device_session_id
                         or active.user_id != body.user_id
@@ -1506,6 +1502,9 @@ def register_mentra_routes(
                             status_code=409, detail="Another Mentra session is active"
                         )
                     require_unpaused()
+                    if active:
+                        _transcript_conflicts.pop((active.user_id, lease_key, active.sitting_id), None)
+                        _image_finalize_errors.pop((active.user_id, lease_key, active.sitting_id), None)
                     _leases[lease_key] = _Lease(
                         sitting_id,
                         body.user_id,
@@ -1602,15 +1601,13 @@ def register_mentra_routes(
             ) from exc
 
         async with _lease_lock:
+            _expire_leases(time.monotonic())
             current = _leases.get(body.soul_id)
             if (
                 not current
-                or current.expires_at <= time.monotonic()
                 or current.sitting_id != session_id
                 or current.user_id != body.user_id
             ):
-                if current and current.expires_at <= time.monotonic():
-                    _leases.pop(body.soul_id, None)
                 record_token(ok=False, error="session_not_found_after_mint")
                 raise HTTPException(status_code=404, detail="Mentra session not found")
         record_token(ok=True)
@@ -2184,9 +2181,9 @@ def register_mentra_routes(
     async def mentra_session_end(session_id: str, body: MentraSessionScope) -> dict[str, bool]:
         key = body.soul_id
         async with _lease_lock:
+            _expire_leases(time.monotonic())
             active = _leases.get(key)
-            if not active or active.expires_at <= time.monotonic():
-                _leases.pop(key, None)
+            if not active:
                 _image_finalize_errors.pop((body.user_id, body.soul_id, session_id), None)
                 _transcript_conflicts.pop((body.user_id, body.soul_id, session_id), None)
                 return {"ok": True}
