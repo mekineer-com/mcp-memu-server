@@ -4,7 +4,7 @@ import logging
 import os
 import sqlite3
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +33,7 @@ def register_admin_routes(
     services_cached: Callable[[], int],
     mcp_enabled: Callable[[], bool],
     shutdown_snapshot: Callable[[], dict[str, Any]],
-    begin_shutdown_drain: Callable[[str | None, str | None, int], bool],
+    begin_shutdown_drain: Callable[..., Awaitable[bool]],
     schedule_shutdown: Callable[[int], None],
     last_calls: deque[dict[str, Any]],
     last_http: deque[dict[str, Any]],
@@ -105,7 +105,7 @@ def register_admin_routes(
             max_wait_sec = 0
         max_wait_sec = max(0, min(max_wait_sec, 3600))
 
-        started = begin_shutdown_drain(
+        started = await begin_shutdown_drain(
             requested_by=requested_by,
             reason=reason,
             max_wait_sec=max_wait_sec,

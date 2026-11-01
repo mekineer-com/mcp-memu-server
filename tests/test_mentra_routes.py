@@ -89,6 +89,7 @@ def _session_app(
     memorize_error: Exception | None = None,
     memorize_hook: Callable[[dict[str, Any]], Any] | None = None,
     read_config: Callable[[], dict[str, Any]] | None = None,
+    is_draining: Callable[[], bool] = lambda: False,
 ) -> tuple[TestClient, dict[str, Any], dict[str, Any]]:
     from app import main
 
@@ -313,6 +314,7 @@ def _session_app(
         get_config=lambda: config,
         update_config=update_config,
         read_config=read_config or (lambda: config),
+        is_draining=is_draining,
         get_activity_pause=lambda *_args: calls.get("pause_reason"),
         get_service_from_scope=get_service,
         load_turn_state_and_soul_card=load_state,
@@ -1110,6 +1112,62 @@ def test_start_rejects_incompatible_photo_protocol_before_mint_or_lease(
     assert calls["state_writes"] == []
     assert not mentra_routes._leases
     assert not mentra_routes._start_claims
+
+
+@pytest.mark.parametrize("busy", ["lease", "claim", "expired"])
+def test_admin_shutdown_coordinates_iris_admission(monkeypatch, busy):
+    from app import main
+
+    mentra = main._mentra_routes
+    monkeypatch.setattr(mentra, "_lease_lock", asyncio.Lock())
+    monkeypatch.setattr(mentra, "_leases", {})
+    monkeypatch.setattr(mentra, "_start_claims", {})
+    monkeypatch.setattr(main, "_SHUTDOWN_STATE", {**main._SHUTDOWN_STATE, "draining": False})
+    scheduled = []
+    def capture_task(coro):
+        scheduled.append(coro.cr_code.co_name)
+        coro.close()
+    monkeypatch.setattr(main.asyncio, "create_task", capture_task)
+    shutdown = next(route.endpoint for route in main.app.routes if getattr(route, "path", "") == "/admin/shutdown")
+    if busy == "claim":
+        mentra._start_claims["TestSoul"] = ("test-sitting", "test-phone")
+    else:
+        mentra._leases["TestSoul"] = mentra._Lease(
+            "test-sitting", "TestOwner", "test-phone",
+            0 if busy == "expired" else main.time.monotonic() + 60,
+            "test-model", "test-voice", "test-presence", "continuous",
+        )
+    try:
+        result = asyncio.run(shutdown({}))
+    except HTTPException as exc:
+        assert busy != "expired"
+        assert exc.status_code == 409
+        assert exc.detail["code"] == "mentra_session_active"
+        assert main._SHUTDOWN_STATE["draining"] is False
+        assert scheduled == []
+    else:
+        assert busy == "expired"
+        assert result["accepted"] is True
+        assert main._SHUTDOWN_STATE["draining"] is True
+        assert not mentra._leases
+        assert scheduled == ["_shutdown_when_idle"]
+
+
+def test_start_admitted_before_drain_refuses_claim_after_drain(monkeypatch, tmp_path):
+    draining = False
+    config = _configured()
+    def read_config():
+        nonlocal draining
+        draining = True
+        return config
+    client, calls, _ = _session_app(monkeypatch, tmp_path,
+        read_config=read_config, is_draining=lambda: draining)
+    result = client.post("/integration/mentra/session/start", json=START)
+    assert result.status_code == 503
+    assert "stopping" in result.json()["detail"]
+    assert calls["token"] == []
+    assert not mentra_routes._start_claims
+    assert not mentra_routes._leases
 
 
 def test_start_allows_same_user_and_soul_name(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

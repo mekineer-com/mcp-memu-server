@@ -1971,7 +1971,9 @@ _admin_routes.register_admin_routes(
     services_cached=_service_factory._services_cached,
     mcp_enabled=lambda: _has_mcp,
     shutdown_snapshot=_shutdown_snapshot,
-    begin_shutdown_drain=_begin_shutdown_drain,
+    begin_shutdown_drain=lambda **kwargs: _mentra_routes.begin_shutdown_drain(
+        lambda: _begin_shutdown_drain(**kwargs)
+    ),
     schedule_shutdown=_schedule_shutdown,
     last_calls=_LAST_CALLS,
     last_http=_LAST_HTTP,
@@ -2117,6 +2119,7 @@ _mentra_routes.register_mentra_routes(
     app,
     get_config=lambda: _CONFIG,
     read_config=lambda: json.loads(_config_path().read_text(encoding="utf-8")),
+    is_draining=lambda: bool(_shutdown_snapshot()["draining"]),
     update_config=lambda body: _update_config(body),
     get_activity_pause=lambda uid, sid: _soul_activity_pause(uid, sid),
     get_service_from_scope=lambda scope: _get_service_from_payload({"user": scope}),

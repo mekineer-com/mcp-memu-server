@@ -599,6 +599,25 @@ def _merge_transcript_events(
     return merged, accepted, duplicates
 
 
+def _expire_leases(now: float) -> None:
+    for key, lease in list(_leases.items()):
+        if lease.expires_at <= now:
+            _leases.pop(key, None)
+            _transcript_conflicts.pop((lease.user_id, key, lease.sitting_id), None)
+            _image_finalize_errors.pop((lease.user_id, key, lease.sitting_id), None)
+
+
+async def begin_shutdown_drain(begin_drain: Callable[[], bool]) -> bool:
+    async with _lease_lock:
+        _expire_leases(time.monotonic())
+        if _leases or _start_claims:
+            raise HTTPException(status_code=409, detail={
+                "code": "mentra_session_active",
+                "message": "Stop the Iris conversation on the phone first",
+            })
+        return begin_drain()
+
+
 async def _release_start_claim_if_owned(lease_key: str, sitting_id: str) -> None:
     async with _lease_lock:
         claim = _start_claims.get(lease_key)
@@ -922,6 +941,7 @@ def register_mentra_routes(
     get_config: Callable[[], dict[str, Any]],
     get_activity_pause: Callable[[str, str], str | None],
     read_config: Callable[[], dict[str, Any]],
+    is_draining: Callable[[], bool] = lambda: False,
     update_config: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     get_service_from_scope: Callable[[dict[str, str]], Any] | None = None,
     load_turn_state_and_soul_card: Callable[..., tuple[dict[str, Any], str | None, Any]] | None = None,
@@ -1130,11 +1150,7 @@ def register_mentra_routes(
         ]
         now = time.monotonic()
         async with _lease_lock:
-            for key, lease in list(_leases.items()):
-                if lease.expires_at <= now:
-                    _leases.pop(key, None)
-                    _transcript_conflicts.pop((lease.user_id, key, lease.sitting_id), None)
-                    _image_finalize_errors.pop((lease.user_id, key, lease.sitting_id), None)
+            _expire_leases(now)
             active_pairs = [
                 (key, lease) for key, lease in _leases.items()
                 if lease.user_id == user_id and (unscoped or key == soul_id)
@@ -1377,6 +1393,8 @@ def register_mentra_routes(
         storage_dir = get_storage_dir()
 
         async with _lease_lock:
+            if is_draining():
+                reject_start(503, "memU Server is stopping; start Iris after restarting it")
             active = _leases.get(lease_key)
             if active and active.expires_at <= time.monotonic():
                 _leases.pop(lease_key, None)
