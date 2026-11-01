@@ -39,6 +39,18 @@ def write_segment_phase(
         con.row_factory = previous_factory
 
 
+def captured_filing_policy(
+    final_cursors: dict[str, dict[str, Any]],
+    rolling_summaries: dict[str, Any],
+    failure_record: dict[str, Any] | None = None,
+) -> dict[str, bool]:
+    return {
+        **{cid: target.get("memory_producing", True) for cid, target in final_cursors.items()},
+        **{cid: False for cid in rolling_summaries},
+        **((failure_record or {}).get("filing_policy") or {}),
+    }
+
+
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     words = sum(len(str(m.get("content") or m.get("mes") or "").split()) for m in messages)
     return int(words / 0.75)
@@ -629,9 +641,7 @@ async def run_memorize_segments(
                     }
                     targets = {cid: value for cid, value in bounds.items()
                                if value.get("memory_producing") is not False}
-                    filing_policy = {cid: value.get("memory_producing", True) for cid, value in bounds.items()}
-                    filing_policy.update({cid: False for cid in rolling_summaries})
-                    filing_policy.update((failure_record or {}).get("filing_policy") or {})
+                    filing_policy = captured_filing_policy(bounds, rolling_summaries, failure_record)
                     failure_record = {
                         "conversation_id": conversation_id,
                         "error": failure_record["error"] if failure_record else "Memorize interrupted before completion. Retry in launcher.",

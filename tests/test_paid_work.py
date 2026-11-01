@@ -1582,7 +1582,7 @@ async def test_retry_names_unreadable_source_without_clearing_failure(monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["success", "pre_save", "review", "historical", "retired_review"])
+@pytest.mark.parametrize("mode", ["success", "automatic_admission", "pre_save", "review", "historical", "retired_review"])
 async def test_joined_background_worker_retry_and_resource_reflection(monkeypatch, request, mode):
     from memu.app.service import MemoryService
     from pydantic import BaseModel
@@ -1691,9 +1691,18 @@ async def test_joined_background_worker_retry_and_resource_reflection(monkeypatc
             processed_cursor=-1, safe=safe, resource_url="unused", chat_key=None, merged_len=len(accepted),
             force=True, sleep_stats=None, segments_dir=segments_dir, cross_memorize=True,
             final_cursors=safe["_final_cursors"])
-    if mode in {"pre_save", "review", "retired_review"}:
-        with pytest.raises(RuntimeError, match="Injected"):
-            await run()
+    if mode in {"automatic_admission", "pre_save", "review", "retired_review"}:
+        if mode == "automatic_admission":
+            with monkeypatch.context() as admission:
+                rejected = AsyncMock(side_effect=RuntimeError("Injected admission failure before worker"))
+                admission.setattr(main, "_memorize_admitted", rejected)
+                assert not await main._run_forced_memorize_from_turn({**safe, "user": scope, "conversation_id": cid})
+                rejected.assert_awaited_once()
+            assert calls == []
+            change_flags()
+        else:
+            with pytest.raises(RuntimeError, match="Injected"):
+                await run()
         failure = main._paid_work_state(**scope)["memorize_failure"]
         assert failure["filing_policy"][quiet] is False and quiet not in failure["targets"]
         if mode == "retired_review":
@@ -1705,7 +1714,7 @@ async def test_joined_background_worker_retry_and_resource_reflection(monkeypatc
         response = await main.retry_memorize(**scope, background_tasks=tasks)
         assert (response if isinstance(response, dict) else json.loads(response.body))["status"] == "accepted"
         await tasks()
-        assert sum(kind == "extract" for kind, _ in calls) == before + int(mode == "pre_save")
+        assert sum(kind == "extract" for kind, _ in calls) == before + int(mode in {"automatic_admission", "pre_save"})
         if mode in {"review", "retired_review"}:
             assert calls == before_retry
         assert main._paid_work_state(**scope)["memorize_failure"] is None

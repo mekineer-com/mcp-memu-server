@@ -250,6 +250,9 @@ async def _run_forced_memorize_from_turn(payload: dict[str, Any]) -> bool:
         _write_conversation_state(cid, user_id=uid, soul_id=sid, updates={"memorize_failure": {
             "conversation_id": cid, "paused": True, "error": "Memorize failed. Retry in launcher.",
             "targets": payload.get("_final_cursors") or {},
+            "filing_policy": _memorize_endpoint.captured_filing_policy(
+                payload.get("_final_cursors") or {}, payload.get("_background_rolling_summaries") or {},
+            ),
         }})
     return success
 
