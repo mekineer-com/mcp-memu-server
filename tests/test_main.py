@@ -10665,42 +10665,53 @@ def test_whatsapp_outbound_writes_never_create_missing_db(tmp_path, monkeypatch,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("annulment_error", [None, TimeoutError, sqlite3.OperationalError])
 async def test_free_turn_chain_queues_whatsapp_outbound(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    annulment_error,
 ) -> None:
-    db_path = tmp_path / "SiriTest.db"
+    db_path = tmp_path / "fictional.db"
     monkeypatch.setattr(main, "_sqlite_current_path", lambda _user_id, _soul_id: db_path)
+    scheduled, calls = [], []
+    marker = "TestOwner::TestSoul"
+    monkeypatch.setattr(main, "_FREE_TURN_INFLIGHT", {marker})
+    monkeypatch.setattr(main, "_schedule_free_turn_follow_up", lambda **kwargs: scheduled.append(kwargs))
+
+    async def apply_annulments(**_kwargs):
+        if annulment_error:
+            raise annulment_error("Fictional intention bookkeeping failure")
+        return ["memory-1"]
+
+    monkeypatch.setattr(main, "_apply_free_turn_annulments", apply_annulments)
 
     class _FakeSvc(AnchorService):
         async def chat(self, *_args, **_kwargs) -> str:
+            calls.append(True)
             return (
-                '{"working_thought":null,"annulments":[],"rehearsal":"continued",'
-                '"response_target":"private","response":"I found something."}'
+                '{"working_thought":null,"annulments":['
+                '{"intention_id":"finish-task","status":"completed"}],"rehearsal":"continued",'
+                '"response_target":"private","response":"I found something.",'
+                '"continue_reason":"Inspect the result", "continue_at":"2026-12-01T12:00:00Z"}'
             )
 
-        async def memorize(self, **_kwargs) -> dict[str, object]:
-            return {"ok": True}
-
-    try:
-        await main._run_free_turn_chain(
-            marker="u1::Siri",
-            service=_FakeSvc(),
-            user_id="u1",
-            soul_id="Siri",
-            conversation_id="whatsapp:dm:Marcos",
-            session_id="session-123",
-            initial_reason="research",
-            initial_contract={
-                "response_target": "listen",
-                "response": "",
-                "rehearsal": "starting",
-            },
-            safe_payload={"timezone": "America/Lima"},
-            soul_card=None,
-        )
-    finally:
-        main._FREE_TURN_INFLIGHT.clear()
+    await main._run_free_turn_chain(
+        marker=marker,
+        service=_FakeSvc(),
+        user_id="TestOwner",
+        soul_id="TestSoul",
+        conversation_id="whatsapp:dm:fictional",
+        session_id="session-123",
+        initial_reason="research",
+        initial_contract={
+            "response_target": "listen",
+            "response": "",
+            "rehearsal": "starting",
+        },
+        safe_payload={"timezone": "UTC"},
+        soul_card=None,
+    )
 
     con = main._sqlite_connect(db_path)
     try:
@@ -10713,6 +10724,11 @@ async def test_free_turn_chain_queues_whatsapp_outbound(
     assert rows[0]["target"] == "private"
     assert rows[0]["target_conversation_id"] is None
     assert rows[0]["response_text"] == "I found something."
+    assert calls == [True] and marker not in main._FREE_TURN_INFLIGHT
+    assert len(scheduled) == (0 if annulment_error else 1)
+    if annulment_error:
+        assert any(record.exc_info and record.exc_info[0] is annulment_error
+                   and "continuation chain failed" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.asyncio

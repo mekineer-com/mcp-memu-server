@@ -174,15 +174,7 @@ async def _run_free_turn_chain(
                 soul_id=soul_id,
                 recap=activity_recap_from_contract(contract),
             )
-            annulments = contract["annulments"]
-            if annulments:
-                await apply_annulments(
-                    service=service,
-                    user_id=user_id,
-                    soul_id=soul_id,
-                    conversation_id=conversation_id,
-                    annulments=annulments,
-                )
+            # Queue the reply before fallible intention bookkeeping.
             response_target = str(contract.get("response_target") or "").strip().lower()
             response = str(contract.get("response") or "").strip()
             media_path = str(contract.get("attachment") or "").strip() or None
@@ -204,6 +196,15 @@ async def _run_free_turn_chain(
                     logger.info("free_turn: queued WhatsApp outbound %s target=%s", out_id, response_target)
                 else:
                     logger.info("free_turn: response ignored for non-WhatsApp conversation")
+            annulments = contract["annulments"]
+            if annulments:
+                await apply_annulments(
+                    service=service,
+                    user_id=user_id,
+                    soul_id=soul_id,
+                    conversation_id=conversation_id,
+                    annulments=annulments,
+                )
             cache_entry = str(contract.get("cache_entry") or "").strip()
             if cache_entry:
                 logger.info("free_turn: cache_entry intentionally ignored for continuation state")
