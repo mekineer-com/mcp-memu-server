@@ -112,7 +112,7 @@ async def test_import_task_owns_continuation_and_releases_once(monkeypatch, mode
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["success", "empty", "empty_failure", "failure", "accepted", "unavailable", "not_due",
                                     "no_pending_segments", "in_progress", "memorize_postprocessing_pending",
-                                    "failure_requires_retry"])
+                                    "failure_requires_retry", "state_read_failure", "import_read_failure"])
 async def test_import_wait_survives_batches_and_hands_off_to_saved_cross_chat(monkeypatch, outcome):
     scoped = {"user_id": "TestOwner", "soul_id": "ImportSoul"}
     cid, trigger = "import:dm:wait", "chat:trigger"
@@ -179,12 +179,27 @@ async def test_import_wait_survives_batches_and_hands_off_to_saved_cross_chat(mo
     tasks = main.BackgroundTasks()
     assert (await main.retry_memorize(**scoped, background_tasks=tasks))["status"] == "accepted"
     assert _endpoint("/imports/status")(**scoped, label="TestApp")["followup_error"] is None
+    if outcome in {"state_read_failure", "import_read_failure"}:
+        name = "_paid_work_state" if outcome == "state_read_failure" else "_soul_import_state"
+        read = getattr(main, name)
+        failed = False
+        def fail_once(*args, **kwargs):
+            nonlocal failed
+            if not failed:
+                failed = True
+                raise sqlite3.OperationalError("Fictional handoff state read failure")
+            return read(*args, **kwargs)
+        monkeypatch.setattr(main, name, fail_once)
     await tasks()
     assert marker not in main._FORCED_MEMORIZE_INFLIGHT
     waiting = outcome not in {"success", "empty", "not_due", "no_pending_segments"}
     assert bool(main._soul_import_state(**scoped)[1]["ordinary_waiting"]) == waiting
     assert bool(main._soul_activity_pause(**scoped)) == waiting
     assert bool(_endpoint("/imports/status")(**scoped, label="TestApp")["followup_error"]) == waiting
+    if outcome in {"state_read_failure", "import_read_failure"}:
+        failure = main._paid_work_state(**scoped)["memorize_failure"]
+        assert failure["conversation_id"] == cid
+        assert "Fictional handoff state read failure" in failure["error"]
 
 
 @pytest.mark.asyncio
@@ -568,6 +583,8 @@ async def test_registration_uses_segments_not_incidental_memories(tmp_path, monk
 async def test_import_retry_recovers_zero_item_segment_before_pending_shortcut(monkeypatch, phase, fail, error, stage):
     scoped = {"user_id": "TestOwner", "soul_id": "TestSoul"}
     cid = "import:dm:zero"
+    monkeypatch.setattr(main, "_resolve_cross_source_paths", lambda: (
+        main._get_storage_dir(main._CONFIG), None, None, None))
     main._write_conversation_state(cid, **scoped, updates={"import_state": {
         "history_end_index": 1, "memorize_cursor": 0, "pending_segment_ids": ["saved"],
         "stage": stage, "error": "Review failed"}})
@@ -592,6 +609,8 @@ async def test_import_retry_recovers_zero_item_segment_before_pending_shortcut(m
     monkeypatch.setattr(conversation_sources, "import_chat_info", lambda **_kw: {
         "conversation_id": cid, "label": "TestApp", "title": None})
     def tail(**_kwargs):
+        if not _kwargs.get("historical"):
+            return []
         assert stage == "memorize"
         assert not main._soul_import_state(**scoped)[1].get("segment_work")
         return []
@@ -612,6 +631,10 @@ async def test_import_retry_recovers_zero_item_segment_before_pending_shortcut(m
         assert response.status_code == 202
         task = next(task for task in tasks if task.get_name() == f"import:{main._memorize_lock_key(**scoped)}")
         await asyncio.wait_for(entered.wait(), 2)
+        status = await main.diag_memorize_pending(**scoped)
+        assert status["paused"] and status["import_running"]
+        assert status["retry_operation"] == "import"
+        assert status["pause_reason"] == "Import failed. Retry in Echo."
         assert main._soul_activity_pause("TestOwner", "OtherSoul") is None
         release.set()
         await task

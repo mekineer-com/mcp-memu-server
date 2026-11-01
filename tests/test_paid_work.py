@@ -642,6 +642,17 @@ async def test_automatic_admission_failure_before_jobs_pauses_and_exposes_retry(
         assert payload is None
         assert not main._paid_work_state(uid, sid).get("memorize_failure")
         assert main._soul_import_state(uid, sid)[1]["ordinary_waiting"] == cid
+        main._write_conversation_state("import:dm:history", user_id=uid, soul_id=sid,
+                                      updates={"import_ordinary_waiting": None})
+        with monkeypatch.context() as admission:
+            rejected = AsyncMock(side_effect=RuntimeError("Fictional admission failure before jobs"))
+            admission.setattr(main, "_memorize_admitted", rejected)
+            assert not await main._run_forced_memorize_from_turn({
+                "user": {"user_id": uid, "soul_id": sid}, "conversation_id": cid,
+            })
+            rejected.assert_awaited_once()
+        assert not main._paid_work_state(uid, sid).get("memorize_failure")
+        assert main._soul_import_state(uid, sid)[1]["ordinary_waiting"] == cid
         main._write_conversation_state("import:dm:history", user_id=uid, soul_id=sid, updates={
             "import_memorize_cursor": 0, "import_stage": "complete",
         })

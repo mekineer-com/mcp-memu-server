@@ -85,7 +85,8 @@ async def run_waiting_memorize(runtime: Any, *, scoped: dict, import_cid: str | 
     success = False
     consolidation_started = False
     payload = None
-    cid = None
+    failure = None
+    cid = import_cid
     try:
         state = runtime._paid_work_state(uid, sid)
         failure = state.get("memorize_failure")
@@ -139,6 +140,8 @@ async def run_waiting_memorize(runtime: Any, *, scoped: dict, import_cid: str | 
         success = False
         runtime.logger.exception("Saved-chat Memorize did not complete for %s", sid)
         failure = runtime._paid_work_state(uid, sid).get("memorize_failure") or failure
+        if cid is None and not failure:
+            raise
         runtime._write_retry_memorize_state(cid, **scoped, updates={"memorize_failure": {
                 **(failure or {}),
                 "conversation_id": (failure or {}).get("conversation_id") or cid, "paused": True,
