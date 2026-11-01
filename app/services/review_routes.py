@@ -352,6 +352,13 @@ def register_review_routes(
         snapshot = _category_snapshot(payload)
         svc = get_service({"user": scope})
         try:
+            con, _ = _summary_db(uid, sid)
+            try:
+                if _soul_summaries.current_revision(con) != snapshot[0]:
+                    raise HTTPException(status_code=409, detail="summary_snapshot_stale")
+            finally:
+                con.close()
+            # Avoid paying for an already-stale edit; the write still rechecks after embedding.
             prepared = await svc.prepare_graph_category_update(
                 category_id, summary=summary, title=title, description=description,
                 category_kind=category_kind, where=scope,

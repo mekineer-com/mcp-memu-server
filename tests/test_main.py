@@ -7267,6 +7267,35 @@ def test_memory_graph_category_update_reserves_summary_revision(monkeypatch: pyt
         con.close()
 
 
+@pytest.mark.asyncio
+async def test_category_edit_rejects_stale_revision_before_embedding(monkeypatch, tmp_path):
+    scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
+    service = _review_test_service(tmp_path, monkeypatch, scope)
+    calls = []
+
+    class Embedder:
+        async def embed(self, texts):
+            calls.extend(texts)
+            return [[0.1, 0.2, 0.3] for _ in texts]
+
+    monkeypatch.setattr(service, "_select_embedding_client", lambda _ctx: Embedder())
+    monkeypatch.setattr(main, "_get_service_from_payload", lambda _payload, **_kwargs: service)
+    con = main._sqlite_connect(tmp_path / "soul.db")
+    try:
+        con.execute("UPDATE soul_state SET summaries_revision = 1 WHERE id = 1")
+        con.commit()
+    finally:
+        con.close()
+    with pytest.raises(HTTPException) as stale:
+        await _route_endpoint("memory_graph_category_update")("c1", "TestOwner", "TestSoul", {
+            "title": "Changed title", "displayed_summary": "shown", "displayed_title": "Review",
+            "displayed_description": "", "summaries_revision": 0,
+        })
+    assert (stale.value.status_code, stale.value.detail) == (409, "summary_snapshot_stale")
+    assert calls == []
+    assert service.database.memory_category_repo.list_categories(scope)["c1"].name == "Review"
+
+
 def test_category_membership_routes_reserve_snapshot_and_forward_state(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
