@@ -1408,6 +1408,57 @@ async def test_reflection_preserves_saved_context_and_prepares_only_fresh_backgr
         assert f"Fresh compact summary {index}" in text
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admission", ["time", "force", "size"])
+@pytest.mark.parametrize("overflow", ["dossiers", "anchors", "weekly", "summary-growth"])
+async def test_reflection_checks_capacity_before_background_cost_and_after_summary(
+    tmp_path, monkeypatch, admission, overflow,
+):
+    path = tmp_path / "reflection.db"
+    scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
+    deps = _make_consolidation_deps(path, tmp_path)
+    deps.write_conversation_state("chat", **scope, updates={"pending_segment_ids": ["chat:0-1"]})
+    prep = {**_inputs(), "status": "ready", "db_path": path,
+        "last_consolidation_at": None if admission == "time" else datetime.now(UTC).isoformat(),
+        "selected_segment_ids": ["chat:0-1"], "segment_inputs": [{"segment_id": "chat:0-1"}]}
+    svc = _DossierContextService(due_ids=("first",) if overflow == "dossiers" else ())
+    svc.database = _make_svc_stub(path).database
+    if overflow == "anchors":
+        prep["narrative_self"] = "Established character. " * 10000
+    history = "A lived span. " * (10000 if overflow == "weekly" else 1)
+    prep["all_chat_history"] = history
+    estimates = consolidation._prepare_dossier_consolidation_prompts(svc, inputs=prep, **scope)[3]
+    budget = (max(estimates.values()) + 100 if overflow == "summary-growth" else estimates[overflow] - 1)
+    profile = "revision" if overflow == "dossiers" else "default"
+    svc.llm_profiles.profiles[profile].context_window_tokens = 8000 + (budget * 5 + 3) // 4
+    summaries = []
+
+    async def summarize(**_kwargs):
+        summaries.append(True)
+        return "Expanded background summary. " * 10000, []
+
+    svc._render_episode_with_background_context = summarize
+    monkeypatch.setattr(consolidation, "gather_consolidation_inputs", lambda *_a, **_kw: prep)
+    monkeypatch.setattr(cross_history, "_load_background_context_for_ai", lambda **_kw: [])
+    monkeypatch.setattr(consolidation, "consolidation_size_due", lambda *_a: True)
+    running = {}
+    with pytest.raises(ValueError, match=f"{'weekly' if overflow == 'summary-growth' else overflow} consolidation prompt exceeds"):
+        await consolidation._run_consolidation_pipeline_once(
+            svc=svc, deps=deps, state_lock=asyncio.Lock(), running=running,
+            load_cross_tail_for_ai=lambda **_kw: [{"conversation_id": "whatsapp:dm:test-background",
+                "source_message_id": "fresh", "memorize_chat": False, "content": "Fresh background."}],
+            format_all_chat_history_for_ai=lambda **kw: history + "\n".join(kw["background_context_blocks"]),
+            conversation_id="chat", force=admission == "force", **scope,
+        )
+    assert summaries == ([True] if overflow == "summary-growth" else [])
+    assert not [call for call in svc.calls if call[0] in {"chat", "apply", "prepare_anchor"}]
+    assert running == {}
+    with sqlite_connect(path) as con:
+        con.row_factory = sqlite3.Row
+        assert conversation_state_from_row(conversation_state_row(con, "chat", **scope))["pending_segment_ids"] == ["chat:0-1"]
+        assert _soul_state.consolidation_failure(_soul_state.read(con))
+
+
 def test_gather_rejects_noncanonical_pending_owner(tmp_path: Path) -> None:
     db_path = tmp_path / "soul.db"
     con = sqlite_connect(db_path)
@@ -2120,7 +2171,8 @@ def test_write_consolidation_outputs_subtracts_gathered_accumulators() -> None:
         assert ss_after["last_consolidation_error_at"] is None
 
 
-def test_write_consolidation_outputs_uses_life_goals_table() -> None:
+@pytest.mark.parametrize("unknown_removal", [None, "old goals", "return goals"])
+def test_write_consolidation_outputs_uses_life_goals_table(unknown_removal) -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp_dir = Path(td)
         db_path = tmp_dir / "soul.db"
@@ -2149,17 +2201,28 @@ def test_write_consolidation_outputs_uses_life_goals_table() -> None:
             updates={"pending_segment_ids": ["ep:1"], "intentions_active": []},
         )
 
+        if unknown_removal:
+            with sqlite_connect(db_path) as con:
+                before = list(con.iterdump())
+            with pytest.raises(ValueError, match="Life-goal removal does not match an active or removed goal"):
+                write_consolidation_outputs(
+                    _make_consolidation_deps(db_path, tmp_dir), _make_svc_stub(db_path),
+                    inputs={"db_path": db_path},
+                    llm_results=_base_llm_results(
+                        life_goal_remove=["old goal", unknown_removal], life_goal_add=["new goal"],
+                    ),
+                    conversation_id="conv-life-goals", soul_id="SoulLG", user_id="UserLG",
+                )
+            with sqlite_connect(db_path) as con:
+                assert list(con.iterdump()) == before
+
         write_consolidation_outputs(
-            _make_consolidation_deps(db_path, tmp_dir),
-            _make_svc_stub(db_path),
+            _make_consolidation_deps(db_path, tmp_dir), _make_svc_stub(db_path),
             inputs={"db_path": db_path},
             llm_results=_base_llm_results(
-                life_goal_remove=["old goal"],
-            life_goal_add=["new goal", "return goal"],
+                life_goal_remove=["old goal"], life_goal_add=["new goal", "return goal"],
             ),
-            conversation_id="conv-life-goals",
-            soul_id="SoulLG",
-            user_id="UserLG",
+            conversation_id="conv-life-goals", soul_id="SoulLG", user_id="UserLG",
         )
 
         check_con = sqlite_connect(db_path)

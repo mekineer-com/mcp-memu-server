@@ -423,9 +423,6 @@ def _prepare_dossier_consolidation_prompts(
         svc.prepare_dossier_revision(
             dossier.id,
             scope,
-            narrative_self=inputs.get("narrative_self"),
-            active_life_goals=inputs["active_life_goals"],
-            removed_life_goals=inputs["removed_life_goals"],
             **evidence_scope,
         )
         for dossier in svc.list_due_dossiers(
@@ -1312,6 +1309,8 @@ ORDER BY updated_at ASC, id ASC
                 elif text in removed_ids:
                     goals_to_delete.append(removed_ids[text])
                     removed_ids.pop(text, None)
+                else:
+                    raise ValueError(f"Life-goal removal does not match an active or removed goal: {text}")
 
             active_goal_count = len(active_ids)
             for desc in llm_results["life_goal_add"]:
@@ -1672,6 +1671,16 @@ async def _run_consolidation_pipeline_once(
                            if old_error else _soul_state.CONSOLIDATION_UNFINISHED),
                 )
         if fresh_background:
+            if prepared is None:
+                prepared = _prepare_dossier_consolidation_prompts(
+                    svc, inputs=prep, soul_id=soul_id, user_id=user_id,
+                )
+            for stage, tokens in prepared[3].items():
+                if tokens:
+                    _check_consolidation_capacity(
+                        svc, stage, tokens,
+                        svc.memorize_config.category_update_llm_profile if stage == "dossiers" else consolidation_profile,
+                    )
             supporting, _ = await svc._render_episode_with_background_context(
                 background_messages=fresh_background, prior_rows=[], soul_name=soul_id,
             )
