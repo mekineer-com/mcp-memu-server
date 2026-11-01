@@ -808,7 +808,7 @@ async def run_memorize_segments(
                     last_result="success",
                 )
         return terminal_result != "cancelled"
-    except Exception as exc:
+    except (Exception, asyncio.CancelledError) as exc:
         try:
             if historical and conversation_id:
                 ctx.write_conversation_state(conversation_id, user_id=uid, soul_id=soul_id,

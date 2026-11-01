@@ -975,7 +975,7 @@ async def test_historical_endpoint_bypasses_frozen_preparation(tmp_path):
     assert tasks.tasks[0].kwargs["memorize_segments"][0][2:4] == (0, 1)
 
 
-async def _run_disposable_segment(tmp_path, svc, rows, safe, final, *, progress=None):
+async def _run_disposable_segment(tmp_path, svc, rows, safe, final, *, progress=None, historical=False):
     progress = {} if progress is None else progress
     segments_dir = tmp_path / "segments"
     segments_dir.mkdir()
@@ -993,7 +993,8 @@ async def _run_disposable_segment(tmp_path, svc, rows, safe, final, *, progress=
         svc=svc, scope={"user_id": "TestOwner", "soul_id": "TestSoul"},
         conversation_id="chat:frozen", soul_id="TestSoul", uid="TestOwner", processed_cursor=8,
         safe=safe, resource_url=str(tmp_path), chat_key=None, merged_len=len(rows), force=True,
-        sleep_stats=None, segments_dir=segments_dir, cross_memorize=True, final_cursors=final, run_ctx=run_ctx,
+        sleep_stats=None, segments_dir=segments_dir, cross_memorize=not historical,
+        final_cursors=None if historical else final, historical=historical, run_ctx=run_ctx,
     )
     if background:
         await asyncio.gather(*background)
@@ -1061,11 +1062,20 @@ async def test_active_rewind_ceiling_survives_regrowth_and_committed_progress(tm
 
 
 @pytest.mark.asyncio
-async def test_rolled_back_job_does_not_publish_processed_rows(tmp_path):
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+@pytest.mark.parametrize("historical", [False, True])
+async def test_rolled_back_job_does_not_publish_processed_rows(tmp_path, error, historical):
     key = main_module._memorize_lock_key("TestOwner", "TestSoul")
     progress = {}
     rows = [{"role": "user", "content": "uncommitted text", "source_conversation_id": "chat:frozen",
              "source_conversation_index": 99}]
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"segments": [{"start": 0, "end": 0}]}))
+    if historical:
+        main_module._write_conversation_state("chat:frozen", user_id="TestOwner", soul_id="TestSoul", updates={
+            "import_state": {"history_end_index": 100, "memorize_cursor": -1,
+                             "stage": "memorize", "error": None, "pending_segment_ids": []},
+        })
 
     class Service(SavedBatchService):
         async def memorize_segments_batch(self, **kwargs):
@@ -1074,21 +1084,66 @@ async def test_rolled_back_job_does_not_publish_processed_rows(tmp_path):
             def abort(session, url, ids):
                 original(session, url, ids)
                 assert "_processed_rows" not in progress[key]
-                raise RuntimeError("disposable rollback")
+                raise error("disposable rollback")
             kwargs["on_segment_saved"] = abort
             return await super().memorize_segments_batch(**kwargs)
 
         async def extract(self, **kwargs):
             return [{}]
 
-    with pytest.raises(RuntimeError, match="disposable rollback"):
+    with pytest.raises(error, match="disposable rollback"):
         await _run_disposable_segment(tmp_path, Service(), rows, {},
-                                     {"chat:frozen": {"cursor": 99, "memory_producing": True}}, progress=progress)
+                                     {"chat:frozen": {"cursor": 99, "memory_producing": True}},
+                                     progress=progress, historical=historical)
     assert "_processed_rows" not in progress[key]
     assert not list((tmp_path / "segments").iterdir())
+    assert json.loads(manifest.read_text())["segments"] == []
     saved, _, _ = main_module._load_turn_state_and_soul_card("chat:frozen", user_id="TestOwner", soul_id="TestSoul")
-    assert saved["memorize_failure"]["targets"]["chat:frozen"]["cursor"] == 99
+    if historical:
+        assert saved["import_state"]["memorize_cursor"] == -1
+        assert saved["import_state"]["pending_segment_ids"] == []
+        assert saved["import_state"]["error"]
+    else:
+        assert saved["memorize_failure"]["targets"]["chat:frozen"]["cursor"] == 99
     assert saved["pending_segment_ids"] == []
+
+
+@pytest.mark.asyncio
+async def test_cancelled_task_retains_committed_segment(tmp_path):
+    entered, finish = asyncio.Event(), asyncio.Event()
+    rows = [{"role": "user", "content": "committed fictional story", "source_conversation_id": "chat:frozen",
+             "source_conversation_index": 99}]
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"segments": [{"start": 0, "end": 0}]}))
+
+    class Service(SavedBatchService):
+        async def memorize_segments_batch(self, **kwargs):
+            result = await super().memorize_segments_batch(**kwargs)
+            entered.set()
+            await finish.wait()
+            return result
+
+        async def extract(self, **kwargs):
+            return [{}]
+
+    service = Service()
+    task = asyncio.create_task(_run_disposable_segment(
+        tmp_path, service, rows, {}, {"chat:frozen": {"cursor": 99, "memory_producing": True}},
+    ))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        saved, _, _ = main_module._load_turn_state_and_soul_card("chat:frozen", user_id="TestOwner", soul_id="TestSoul")
+        assert saved["pending_segment_ids"] == ["chat:frozen:0-0"]
+        with service._sqlite_write_session(service.database) as session:
+            urls = [row[0] for row in session.connection().exec_driver_sql("SELECT url FROM resources")]
+        assert urls == [str(next((tmp_path / "segments").iterdir()))]
+        assert json.loads(manifest.read_text())["segments"] == [{"start": 0, "end": 0}]
+    finally:
+        finish.set()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
