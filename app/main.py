@@ -815,8 +815,9 @@ async def _shutdown_when_idle(max_wait_sec: int) -> None:
     while True:
         with _STATE_LOCK:
             active_work = int(_ACTIVE_WORK_REQUESTS)
+            active_followups = bool(_FREE_TURN_FOLLOW_UP_INFLIGHT)
         active_background = _active_background_task_count()
-        if active_work <= 0 and active_background <= 0:
+        if active_work <= 0 and active_background <= 0 and not active_followups:
             break
         if deadline is not None and time.time() >= deadline:
             timed_out = True
@@ -1521,6 +1522,9 @@ async def _scheduled_conversation_turn(conversation_id: str, payload: dict[str, 
 
 
 async def _run_due_free_turn_followups_once() -> int:
+    with _STATE_LOCK:
+        if _SHUTDOWN_STATE["draining"]:
+            return 0
     if _owner.read_owner(_CONFIG) is None:
         return 0
     return await _free_turn._run_due_free_turn_followups_once(

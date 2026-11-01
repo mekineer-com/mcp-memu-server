@@ -11004,32 +11004,42 @@ def test_free_turn_empty_claim_does_not_create_wal_sidecars(tmp_path: Path, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown_phase", [None, "retrieve", "turn"])
 async def test_due_free_turn_follow_up_runs_fresh_turn_and_queues_outbound(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    shutdown_phase: str | None,
 ) -> None:
-    db_path = tmp_path / "SiriTest.db"
+    db_path = tmp_path / "TestSoul.db"
+    monkeypatch.setattr(main, "_SHUTDOWN_STATE", {**main._SHUTDOWN_STATE, "draining": False, "stopping": False})
+    monkeypatch.setattr(main, "_ACTIVE_WORK_REQUESTS", 0)
+    monkeypatch.setattr(main, "_BACKGROUND_TASKS", set())
+    monkeypatch.setattr(main, "_FREE_TURN_FOLLOW_UP_INFLIGHT", set())
     monkeypatch.setattr(main, "_sqlite_current_path", lambda _user_id, _soul_id: db_path)
     monkeypatch.setattr(main, "_free_turn_followup_db_paths", lambda: [db_path])
     monkeypatch.setattr(main._owner, "read_owner", lambda _config: "u1")
 
     followup_id = main._schedule_free_turn_follow_up(
         user_id="u1",
-        soul_id="Siri",
-        conversation_id="whatsapp:dm:Marcos",
+        soul_id="TestSoul",
+        conversation_id="whatsapp:dm:test-owner",
         continue_at=(datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
-        continue_reason="Check whether Marcos got home safely.",
+        continue_reason="Check whether the owner got home safely.",
         safe_payload={
-            "user": {"user_id": "u1", "soul_id": "Siri"},
-            "chat_name": "Marcos",
+            "user": {"user_id": "u1", "soul_id": "TestSoul"},
+            "chat_name": "Test Owner",
             "allow_public_response": True,
         },
     )
     assert followup_id
     calls: dict[str, Any] = {}
+    entered, release = asyncio.Event(), asyncio.Event()
 
     async def _fake_retrieve(conversation_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         calls["retrieve"] = {"conversation_id": conversation_id, "payload": payload}
+        if shutdown_phase == "retrieve":
+            entered.set()
+            await release.wait()
         return {
             "ok": True,
             "turn_user_prompt": "fresh prompt",
@@ -11044,12 +11054,40 @@ async def test_due_free_turn_follow_up_runs_fresh_turn_and_queues_outbound(
     async def _fake_turn(conversation_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         calls["turn"] = {"conversation_id": conversation_id, "payload": payload}
         calls["preserve_undo"] = main._TURN_PRESERVE_UNDO.get()
+        if shutdown_phase == "turn":
+            entered.set()
+            await release.wait()
         return {"ok": True, "response_target": "private", "response": "follow-up note"}
 
     monkeypatch.setattr(main, "conversation_retrieve", _fake_retrieve)
     monkeypatch.setattr(main, "conversation_turn", _fake_turn)
 
-    assert await main._run_due_free_turn_followups_once() == 1
+    if shutdown_phase is None:
+        assert await main._run_due_free_turn_followups_once() == 1
+    else:
+        signals: list[int] = []
+        monkeypatch.setattr(main.signal, "raise_signal", signals.append)
+        followup_task = asyncio.create_task(main._run_due_free_turn_followups_once())
+        shutdown_task = None
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            assert main._FREE_TURN_FOLLOW_UP_INFLIGHT
+            assert main._begin_shutdown_drain("test", "fixture shutdown", 0)
+            shutdown_task = asyncio.create_task(main._shutdown_when_idle(max_wait_sec=0))
+            await asyncio.sleep(0.1)
+            assert signals == []
+            release.set()
+            assert await asyncio.wait_for(followup_task, timeout=1) == 1
+            await asyncio.wait_for(shutdown_task, timeout=1)
+            assert signals == [main.signal.SIGINT]
+            assert not main._FREE_TURN_FOLLOW_UP_INFLIGHT
+            monkeypatch.setattr(main, "_claim_due_free_turn_followups",
+                                lambda *_a, **_k: pytest.fail("No new claims during drain"))
+            assert await main._run_due_free_turn_followups_once() == 0
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(followup_task, *([shutdown_task] if shutdown_task else []),
+                                                 return_exceptions=True), timeout=2)
     assert calls["preserve_undo"] is True
     assert main._TURN_PRESERVE_UNDO.get() is False
 
@@ -11058,12 +11096,12 @@ async def test_due_free_turn_follow_up_runs_fresh_turn_and_queues_outbound(
     assert "message" not in calls["retrieve"]["payload"]
     assert "query" not in calls["retrieve"]["payload"]
     assert calls["retrieve"]["payload"]["self_turn_label"] == "Scheduled wake"
-    assert "Check whether Marcos got home safely." in calls["retrieve"]["payload"]["self_turn_directive"]
+    assert "Check whether the owner got home safely." in calls["retrieve"]["payload"]["self_turn_directive"]
     assert "message" not in calls["turn"]["payload"]
     assert calls["turn"]["payload"]["load_source_history"] is True
     assert calls["turn"]["payload"]["history"] == []
     assert calls["turn"]["payload"]["self_turn_label"] == "Scheduled wake"
-    assert "Check whether Marcos got home safely." in calls["turn"]["payload"]["self_turn_directive"]
+    assert "Check whether the owner got home safely." in calls["turn"]["payload"]["self_turn_directive"]
     assert calls["turn"]["payload"]["prompt_override_payload"]["user_prompt"] == "fresh prompt"
     trace_id = calls["retrieve"]["payload"]["trace_id"]
     assert isinstance(trace_id, str)
