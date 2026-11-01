@@ -397,6 +397,14 @@ def test_get_service_from_payload_passes_claude_code_settings(monkeypatch: pytes
         changed = {**original, "srmm": {"api_key": "must-not-be-used"}}
         assert service_factory._get_service_from_payload(changed, **kwargs) is out
 
+    if operation != "st_reply":
+        inherited = {key: value for key, value in payload.items() if key != "claude_code"}
+        for invalid_mode in (None, "false", 0, 1):
+            with pytest.raises(HTTPException, match="claude_code must be a Boolean"):
+                service_factory._get_service_from_payload(
+                    inherited, **{**kwargs, "config": {**cfg, "claude_code": invalid_mode}},
+                )
+
     opposite_payload = {**payload, "claude_code": not effective_mode}
     opposite = service_factory._get_service_from_payload(opposite_payload, **kwargs)
     if operation is not None:

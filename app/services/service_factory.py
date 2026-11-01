@@ -318,7 +318,7 @@ def _get_service_from_payload(
             if isinstance(payload.get(key), dict):
                 for field in fields:
                     payload[key].pop(field, None)
-    claude_code = False if operation == "st_reply" else payload.get("claude_code", bool(config.get("claude_code", False)))
+    claude_code = False if operation == "st_reply" else payload.get("claude_code", config.get("claude_code", False))
     if type(claude_code) is not bool:
         raise HTTPException(status_code=400, detail="claude_code must be a Boolean")
     service_key_raw = _derive_service_key(payload, extract_scope=extract_scope)
