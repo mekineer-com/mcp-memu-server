@@ -11,7 +11,7 @@ import time
 import uuid
 import warnings
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -154,6 +154,7 @@ _message_log._main = sys.modules[__name__]
 _PROMPT_LOGGER = logging.getLogger("uvicorn.error")
 _MENTRA_RECALL_ACTIVE: ContextVar[bool] = ContextVar("mentra_recall_active", default=False)
 _TURN_PRESERVE_UNDO: ContextVar[bool] = ContextVar("turn_preserve_undo", default=False)
+_TURN_REPLY_PUBLISHER: ContextVar[Callable[[dict[str, Any]], None] | None] = ContextVar("turn_reply_publisher", default=None)
 
 
 @asynccontextmanager
@@ -1516,11 +1517,15 @@ async def _run_free_turn_followup(row: dict[str, Any], db_path: Path) -> None:
     )
 
 
-async def _scheduled_conversation_turn(conversation_id: str, payload: dict[str, Any]) -> Any:
+async def _scheduled_conversation_turn(
+    conversation_id: str, payload: dict[str, Any], *, publish_reply: Callable[[dict[str, Any]], None],
+) -> Any:
     token = _TURN_PRESERVE_UNDO.set(True)
+    publisher_token = _TURN_REPLY_PUBLISHER.set(publish_reply)
     try:
         return await conversation_turn(conversation_id, payload)
     finally:
+        _TURN_REPLY_PUBLISHER.reset(publisher_token)
         _TURN_PRESERVE_UNDO.reset(token)
 
 
@@ -4771,6 +4776,11 @@ async def conversation_turn(
 
         turn_cache_entry = str(turn_contract.get("cache_entry") or "").strip()
         normalized_annulments = turn_contract["annulments"]
+        # Scheduled wakes publish first; ordinary replies retain their atomic state/Undo write.
+        publish_reply = _TURN_REPLY_PUBLISHER.get()
+        if not dry_run and publish_reply is not None:
+            publish_reply(turn_contract)
+            _TURN_REPLY_PUBLISHER.set(None)  # Continuation/APImw tasks must not inherit this wake's publisher.
         turn_annulment_ids = [
             row["intention_id"]
             for row in normalized_annulments
@@ -4874,7 +4884,7 @@ async def conversation_turn(
                     "conversation_turn: missing chat_name for respond; continuing without chat label"
                 )
 
-        if attachment and not dry_run:
+        if attachment and not dry_run and publish_reply is None:
             if response_target in {"respond", "private"} and cid.startswith("whatsapp:"):
                 out_id = _insert_whatsapp_outbound(
                     user_id=uid,

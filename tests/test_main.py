@@ -11166,7 +11166,9 @@ async def test_due_free_turn_follow_up_runs_fresh_turn_and_queues_outbound(
         if shutdown_phase == "turn":
             entered.set()
             await release.wait()
-        return {"ok": True, "response_target": "private", "response": "follow-up note"}
+        result = {"ok": True, "response_target": "private", "response": "follow-up note"}
+        main._TURN_REPLY_PUBLISHER.get()(result)
+        return result
 
     monkeypatch.setattr(main, "conversation_retrieve", _fake_retrieve)
     monkeypatch.setattr(main, "conversation_turn", _fake_turn)
@@ -11199,6 +11201,7 @@ async def test_due_free_turn_follow_up_runs_fresh_turn_and_queues_outbound(
                                                  return_exceptions=True), timeout=2)
     assert calls["preserve_undo"] is True
     assert main._TURN_PRESERVE_UNDO.get() is False
+    assert main._TURN_REPLY_PUBLISHER.get() is None
 
     assert calls["retrieve"]["payload"]["load_source_history"] is True
     assert calls["retrieve"]["payload"]["is_live_turn"] is False
@@ -11236,10 +11239,12 @@ async def test_due_free_turn_follow_up_runs_fresh_turn_and_queues_outbound(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cli", [False, True])
+@pytest.mark.parametrize("failure", [None, "embedding", "state"])
 async def test_due_free_turn_follow_up_from_sillytavern_queues_private_whatsapp(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     cli: bool,
+    failure,
 ) -> None:
     db_path = tmp_path / "TestSoul.db"
     monkeypatch.setattr(main, "_sqlite_current_path", lambda _user_id, _soul_id: db_path)
@@ -11272,7 +11277,9 @@ async def test_due_free_turn_follow_up_from_sillytavern_queues_private_whatsapp(
             assert bool(kwargs.get("session_id")) is cli
             return json.dumps({"working_thought": None, "annulments": [], "rehearsal": "Fictional findings.",
                               "response_target": "respond", "response": "I found it.",
-                              "activity_recap": "I checked the fictional garden."})
+                              "activity_recap": "I checked the fictional garden.",
+                              **({"continue_reason": "Inspect again", "continue_at": "2026-12-01T12:00:00Z"}
+                                 if failure else {})})
 
     def service(payload, *, operation=None):
         operations.append(operation)
@@ -11284,6 +11291,17 @@ async def test_due_free_turn_follow_up_from_sillytavern_queues_private_whatsapp(
     monkeypatch.setattr(main, "_prepare_auto_memorize", lambda *_a, **_kw: (0, None))
     monkeypatch.setitem(main._CONFIG, "claude_code", cli)
     monkeypatch.setitem(main._CONFIG, "retrieve", {"apimw_enabled": False})
+    if failure:
+        def fail_state(*_args, **_kwargs):
+            raise sqlite3.OperationalError("Fictional state write failure")
+
+        async def fail_embedding(**_kwargs):
+            raise TimeoutError("Fictional intention embedding failure")
+
+        if failure == "embedding":
+            monkeypatch.setattr(main, "_prepare_annulment_memories", fail_embedding)
+        else:
+            monkeypatch.setattr(main, "_turn_state_write", fail_state)
 
     async def capture_runner(row, path):
         original_rows.append(row)
@@ -11323,17 +11341,27 @@ async def test_due_free_turn_follow_up_from_sillytavern_queues_private_whatsapp(
     try:
         con.row_factory = sqlite3.Row
         followup = con.execute("SELECT * FROM free_turn_followups WHERE id = ?", (followup_id,)).fetchone()
+        assert con.execute("SELECT COUNT(*) FROM free_turn_followups").fetchone()[0] == 1
         outbounds = con.execute("SELECT * FROM whatsapp_pending_outbounds").fetchall()
     finally:
         con.close()
 
-    assert followup["status"] == "completed"
+    assert followup["status"] == ("failed" if failure else "completed")
+    if failure:
+        assert "504" in followup["last_error"] if failure == "embedding" else "500" in followup["last_error"]
     assert json.loads(followup["payload_json"]) == stored
     assert len(outbounds) == 1
     assert outbounds[0]["origin_conversation_id"] == "sillytavern:chat-1"
     assert outbounds[0]["target"] == "private"
     metadata = json.loads(outbounds[0]["metadata_json"])
     assert metadata["requested_target"] == "respond"
+    assert main._TURN_REPLY_PUBLISHER.get() is None and main._TURN_PRESERVE_UNDO.get() is False
+    if failure:
+        # A call outside the scheduled wrapper must still fail without publishing.
+        with pytest.raises(HTTPException):
+            await native_turn("sillytavern:chat-1", calls[-1])
+        with main._sqlite_connect(db_path) as con:
+            assert con.execute("SELECT COUNT(*) FROM whatsapp_pending_outbounds").fetchone()[0] == 1
 
 
 @pytest.mark.asyncio
@@ -11341,18 +11369,18 @@ async def test_due_free_turn_follow_up_enqueue_failure_marks_failed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    db_path = tmp_path / "SiriTest.db"
+    db_path = tmp_path / "TestSoul.db"
     monkeypatch.setattr(main, "_sqlite_current_path", lambda _user_id, _soul_id: db_path)
     monkeypatch.setattr(main, "_free_turn_followup_db_paths", lambda: [db_path])
     monkeypatch.setattr(main._owner, "read_owner", lambda _config: "u1")
 
     followup_id = main._schedule_free_turn_follow_up(
         user_id="u1",
-        soul_id="Siri",
-        conversation_id="whatsapp:dm:Marcos",
+        soul_id="TestSoul",
+        conversation_id="whatsapp:dm:test-owner",
         continue_at=(datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
         continue_reason="Check in.",
-        safe_payload={"user": {"user_id": "u1", "soul_id": "Siri"}},
+        safe_payload={"user": {"user_id": "u1", "soul_id": "TestSoul"}},
     )
     assert followup_id
 
@@ -11368,7 +11396,9 @@ async def test_due_free_turn_follow_up_enqueue_failure_marks_failed(
         }
 
     async def _fake_turn(_conversation_id: str, _payload: dict[str, Any]) -> dict[str, Any]:
-        return {"ok": True, "response_target": "private", "response": "Checking in."}
+        result = {"ok": True, "response_target": "private", "response": "Checking in."}
+        main._TURN_REPLY_PUBLISHER.get()(result)
+        return result
 
     def _fail_insert(**_kwargs: Any) -> str:
         raise RuntimeError("queue unavailable")
@@ -11629,12 +11659,14 @@ def _make_turn_monkeypatches(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scheduled", [False, True])
 async def test_conversation_turn_attachment_enqueues_captioned_outbound_without_inline_response(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    scheduled: bool,
 ) -> None:
-    """Normal WhatsApp turn with attachment queues one captioned media outbound row."""
-    db_path = tmp_path / "SiriTest.db"
+    """Ordinary and scheduled WhatsApp turns each queue media exactly once."""
+    db_path = tmp_path / "TestSoul.db"
     con = main._sqlite_connect(db_path)
     try:
         con.row_factory = sqlite3.Row
@@ -11643,7 +11675,7 @@ async def test_conversation_turn_attachment_enqueues_captioned_outbound_without_
     finally:
         con.close()
 
-    workspace = tmp_path / "siri-workspace"
+    workspace = tmp_path / "fictional-workspace"
     workspace.mkdir()
     media_path = workspace / "report.pdf"
     media_path.write_text("report")
@@ -11658,10 +11690,10 @@ async def test_conversation_turn_attachment_enqueues_captioned_outbound_without_
     )
 
     payload = {
-        "user": {"user_id": "u1", "soul_id": "Siri", "conversation_id": "whatsapp:dm:Marcos"},
+        "user": {"user_id": "u1", "soul_id": "TestSoul", "conversation_id": "whatsapp:dm:test-owner"},
         "message": "send me the report",
-        "user_name": "Marcos",
-        "chat_name": "Marcos",
+        "user_name": "Test Owner",
+        "chat_name": "Test Owner",
         "chat_type": "dm",
         "history": [],
         "prompt_override_payload": {
@@ -11673,10 +11705,19 @@ async def test_conversation_turn_attachment_enqueues_captioned_outbound_without_
         },
     }
 
-    out = await main.conversation_turn("whatsapp:dm:Marcos", payload)
+    if scheduled:
+        def publish(contract):
+            main._free_turn._queue_free_turn_reply(
+                contract, user_id="u1", soul_id="TestSoul", conversation_id="whatsapp:dm:test-owner",
+                metadata={"source": "free_turn_follow_up"}, insert_whatsapp_outbound=main._insert_whatsapp_outbound,
+            )
+
+        out = await main._scheduled_conversation_turn("whatsapp:dm:test-owner", payload, publish_reply=publish)
+    else:
+        out = await main.conversation_turn("whatsapp:dm:test-owner", payload)
 
     assert out["ok"] is True
-    assert out["response"] == ""
+    assert out["response"] == ("Here is your report." if scheduled else "")
     assert "attachment" not in out
 
     con = main._sqlite_connect(db_path)
@@ -11692,7 +11733,7 @@ async def test_conversation_turn_attachment_enqueues_captioned_outbound_without_
     assert rows[0]["target"] == "respond"
     import json as _json
     meta = _json.loads(rows[0]["metadata_json"] or "{}")
-    assert meta.get("source") == "turn_attachment"
+    assert meta.get("source") == ("free_turn_follow_up" if scheduled else "turn_attachment")
 
 
 @pytest.mark.asyncio

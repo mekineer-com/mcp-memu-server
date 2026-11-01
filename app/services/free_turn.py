@@ -104,6 +104,25 @@ def _turn_generation_metadata(service: Any) -> dict[str, str]:
     return out
 
 
+def _queue_free_turn_reply(
+    contract: dict[str, Any], *, user_id: str, soul_id: str, conversation_id: str,
+    metadata: dict[str, Any], insert_whatsapp_outbound: Callable[..., str],
+    non_whatsapp_private: bool = False,
+) -> str | None:
+    target = str(contract.get("response_target") or "").strip().lower()
+    response = str(contract.get("response") or "").strip()
+    whatsapp = conversation_id.startswith("whatsapp:")
+    media_path = (str(contract.get("attachment") or "").strip() or None) if whatsapp else None
+    if (target not in {"respond", "private"} or not (response or media_path)
+            or (not whatsapp and not non_whatsapp_private)):
+        return None
+    return insert_whatsapp_outbound(
+        user_id=user_id, soul_id=soul_id, origin_conversation_id=conversation_id,
+        target=target if whatsapp else "private", response_text=response,
+        media_path=media_path, metadata=metadata,
+    )
+
+
 async def _run_free_turn_chain(
     *,
     marker: str,
@@ -175,27 +194,13 @@ async def _run_free_turn_chain(
                 recap=activity_recap_from_contract(contract),
             )
             # Queue the reply before fallible intention bookkeeping.
-            response_target = str(contract.get("response_target") or "").strip().lower()
-            response = str(contract.get("response") or "").strip()
-            media_path = str(contract.get("attachment") or "").strip() or None
-            if response_target in {"respond", "private"} and (response or media_path):
-                if conversation_id.startswith("whatsapp:"):
-                    out_id = insert_whatsapp_outbound(
-                        user_id=user_id,
-                        soul_id=soul_id,
-                        origin_conversation_id=conversation_id,
-                        target=response_target,
-                        response_text=response,
-                        media_path=media_path,
-                        metadata={
-                            "reason": reason,
-                            "continuation_index": continuation_index,
-                            "source": "free_turn",
-                        },
-                    )
-                    logger.info("free_turn: queued WhatsApp outbound %s target=%s", out_id, response_target)
-                else:
-                    logger.info("free_turn: response ignored for non-WhatsApp conversation")
+            out_id = _queue_free_turn_reply(
+                contract, user_id=user_id, soul_id=soul_id, conversation_id=conversation_id,
+                metadata={"reason": reason, "continuation_index": continuation_index, "source": "free_turn"},
+                insert_whatsapp_outbound=insert_whatsapp_outbound,
+            )
+            if out_id:
+                logger.info("free_turn: queued WhatsApp outbound %s", out_id)
             annulments = contract["annulments"]
             if annulments:
                 await apply_annulments(
@@ -615,25 +620,18 @@ async def _run_free_turn_followup(
             "is_live_turn": False,
             "trace_id": trace_id,
         }
-        result = await conversation_turn(conversation_id, turn_payload)
-        response_target = str(result.get("response_target") or "").strip().lower()
-        response = str(result.get("response") or "").strip()
-        media_path = str(result.get("attachment") or "").strip() or None
-        if response_target in {"respond", "private"} and (response or media_path):
-            outbound_target = response_target if conversation_id.startswith("whatsapp:") else "private"
-            insert_whatsapp_outbound(
-                user_id=user_id,
-                soul_id=soul_id,
-                origin_conversation_id=conversation_id,
-                target=outbound_target,
-                response_text=response,
-                media_path=media_path,
+        def publish_reply(contract: dict[str, Any]) -> None:
+            _queue_free_turn_reply(
+                contract, user_id=user_id, soul_id=soul_id, conversation_id=conversation_id,
+                insert_whatsapp_outbound=insert_whatsapp_outbound, non_whatsapp_private=True,
                 metadata={
                     "source": "free_turn_follow_up",
                     "followup_id": followup_id,
-                    "requested_target": response_target,
+                    "requested_target": str(contract.get("response_target") or "").strip().lower(),
                 },
             )
+
+        await conversation_turn(conversation_id, turn_payload, publish_reply=publish_reply)
         mark_free_turn_followup(db_path, followup_id, status="completed")
     except Exception as exc:
         logger.exception("free_turn: follow_up failed id=%s", followup_id)
