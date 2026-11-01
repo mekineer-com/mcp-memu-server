@@ -1135,6 +1135,10 @@ async def run_consolidation_llm(
     )
     if not str(inputs.get("narrative_self") or "").strip() and not identity["narrative_self"]:
         raise ValueError("First identity maintenance requires narrative_self replacement")
+    known_goals = set(inputs["active_life_goals"]) | set(inputs["removed_life_goals"])
+    for text in identity["life_goal_remove"]:
+        if text not in known_goals:
+            raise ValueError(f"Life-goal removal does not match an active or removed goal: {text}")
 
     weekly = None
     if not inputs.get("historical"):

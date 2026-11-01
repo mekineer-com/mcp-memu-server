@@ -343,12 +343,34 @@ async def test_consolidation_preflight_reserves_output_ceiling() -> None:
 
 
 @pytest.mark.asyncio
-async def test_anchor_then_weekly_stages_prepare_writes_only_after_both_validate() -> None:
+@pytest.mark.parametrize("removal", [None, "Stay curious", "Old goal", "Unknown goal"])
+async def test_anchor_then_weekly_stages_prepare_writes_only_after_both_validate(removal) -> None:
     svc = _DossierContextService()
     inputs = _inputs()
+    inputs["removed_life_goals"] = ["Old goal"]
+    original_chat = svc.chat
+
+    async def chat(prompt, **kwargs):
+        raw = await original_chat(prompt, **kwargs)
+        if removal and kwargs["step"] == "anchors":
+            return raw.replace('<life_goals action="keep"><add></add><remove></remove></life_goals>',
+                               f'<life_goals action="update"><remove>{removal}</remove></life_goals>')
+        return raw
+
+    svc.chat = chat
     await prepare_dossier_consolidation_context(
         svc, inputs=inputs, soul_id="TestSoul", user_id="TestUser"
     )
+    if removal == "Unknown goal":
+        async def no_embed(*_args, **_kwargs):
+            pytest.fail("Invalid removal must fail before embedding")
+
+        svc.embed = no_embed
+        with pytest.raises(ValueError, match="Life-goal removal does not match an active or removed goal"):
+            await run_consolidation_llm(svc, inputs=inputs, soul_id="TestSoul", user_id="TestUser")
+        assert [call for call in svc.calls if call[0] == "chat"] == [("chat", "anchors")]
+        assert not [call for call in svc.calls if call[0] == "prepare_anchor"]
+        return
     out = await run_consolidation_llm(
         svc, inputs=inputs, soul_id="TestSoul", user_id="TestUser"
     )
