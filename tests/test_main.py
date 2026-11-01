@@ -3662,8 +3662,11 @@ def test_retry_reconstructs_quiet_and_tail_context_under_captured_policy(monkeyp
     assert any(row["source_conversation_id"] == "replika:tail" and row["memorize_chat"] is False for row in result["conversation"])
 
 
-@pytest.mark.parametrize("live,captured", [(True, None), (False, None), (False, True), (True, False), (None, None)])
-def test_retry_anchor_uses_one_policy_for_cursor_and_filing(tmp_path, monkeypatch, live, captured):
+@pytest.mark.parametrize("live,captured,change_during_read", [
+    (True, None, False), (False, None, False), (False, True, False), (True, False, False), (None, None, False),
+    (True, None, True), (False, None, True),
+])
+def test_retry_anchor_uses_one_policy_for_cursor_and_filing(tmp_path, monkeypatch, live, captured, change_during_read):
     scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
     cid = "whatsapp:dm:19990000001"
     main._write_conversation_state(cid, **scope, updates={
@@ -3681,6 +3684,10 @@ def test_retry_anchor_uses_one_policy_for_cursor_and_filing(tmp_path, monkeypatc
     def source(**kwargs):
         assert expected is not None, "Excluded anchor must not read its source"
         seen.append(kwargs["since_cursor"])
+        if change_during_read:
+            (tmp_path / "memu.json").write_text(json.dumps({"whatsapp": {"channels": {
+                "19990000001@s.whatsapp.net": {"policy": "full", "memorize": not live},
+            }}}))
         return [{"role": "user", "content": f"Fictional row {index}", "source_message_id": f"id-{index}",
                  "source_conversation_index": index, "received_at": "2026-01-01T12:00:00+00:00"}
                 for index in range(1, 4) if index > kwargs["since_cursor"]]

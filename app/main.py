@@ -3138,6 +3138,8 @@ def _saved_memorize_payload(cid: str, user_id: str, soul_id: str, failure: dict 
         **((failure or {}).get("filing_policy") or {}),
     }
     memory_producing = _cross_history._source_memorize_policy(cid, state, filing_policy)
+    if memory_producing is not None:
+        filing_policy[cid] = memory_producing
     saved_cursor = _effective_digest_cursor_from_row(state)
     web_source = _message_log.derive_source_label(cid).startswith("whatsapp:")
     try:
