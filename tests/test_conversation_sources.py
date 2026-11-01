@@ -123,6 +123,7 @@ def test_sql_import_mixed_upload_keeps_registered_modes_and_source_days(tmp_path
     assert [m["source_conversation_index"] for m in floor] == [2, 3, 4]
     normalized = _normalize_conversation(current)
     assert normalized[0]["app_label"] == "Kindroid" and normalized[0]["source_day"] == "2025-01-01"
+    assert normalized[0]["received_at"] == "2024-12-31T22:30:00+00:00"
     with sqlite3.connect(source) as con:
         assert json.loads(con.execute("SELECT raw_json FROM imported_messages WHERE position = 3").fetchone()[0])["id"] == "3"
     assert "import_metadata" not in normalized[0]
