@@ -1085,14 +1085,14 @@ async def test_rolled_back_job_does_not_publish_processed_rows(tmp_path, error, 
             def abort(session, url, ids):
                 original(session, url, ids)
                 assert "_processed_rows" not in progress[key]
-                raise error("disposable rollback")
+                raise error() if error is asyncio.CancelledError else error("disposable rollback")
             kwargs["on_segment_saved"] = abort
             return await super().memorize_segments_batch(**kwargs)
 
         async def extract(self, **kwargs):
             return [{}]
 
-    with pytest.raises(error, match="disposable rollback"):
+    with pytest.raises(error):
         await _run_disposable_segment(tmp_path, Service(), rows, {},
                                      {"chat:frozen": {"cursor": 99, "memory_producing": True}},
                                      progress=progress, historical=historical)
@@ -1103,9 +1103,12 @@ async def test_rolled_back_job_does_not_publish_processed_rows(tmp_path, error, 
     if historical:
         assert saved["import_state"]["memorize_cursor"] == -1
         assert saved["import_state"]["pending_segment_ids"] == []
-        assert saved["import_state"]["error"]
+        reason = saved["import_state"]["error"]
     else:
         assert saved["memorize_failure"]["targets"]["chat:frozen"]["cursor"] == 99
+        reason = saved["memorize_failure"]["error"]
+    assert reason == ("Memorize interrupted. Retry required." if error is asyncio.CancelledError
+                      else "Memorize failed: disposable rollback")
     assert saved["pending_segment_ids"] == []
 
 
