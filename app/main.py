@@ -3137,11 +3137,13 @@ def _saved_memorize_payload(cid: str, user_id: str, soul_id: str, failure: dict 
            for target_cid, target in (failure or {}).get("targets", {}).items()},
         **((failure or {}).get("filing_policy") or {}),
     }
-    memory_producing = filing_policy.get(cid, state.get("memorize_chat", True))
+    memory_producing = _cross_history._source_memorize_policy(cid, state, filing_policy)
     saved_cursor = _effective_digest_cursor_from_row(state)
     web_source = _message_log.derive_source_label(cid).startswith("whatsapp:")
     try:
-        if memory_producing:
+        if memory_producing is None:
+            history = []
+        elif memory_producing:
             cursor, floor, web_source = _resolve_source_cursor(
                 cid, saved_cursor, state.get("digest_cursor_source_message_id"),
                 state.get("digest_cursor_ts"), rolling=False, hermes_home_path=hermes,
@@ -3149,12 +3151,13 @@ def _saved_memorize_payload(cid: str, user_id: str, soul_id: str, failure: dict 
         else:
             cursor, floor, web_source = _cross_history._resolve_background_cursor(cid, state)
             saved_cursor = cursor
-        history = _load_tail_for_source_conversation(
-            conversation_id=cid, user_id=user_id, soul_id=soul_id, since_cursor=cursor,
-            recent_fallback_messages=0, storage_dir=storage, hermes_home_path=hermes,
-            sessions_index_path=sessions, state_db_path=channels, min_timestamp=floor,
-            import_state=state.get("import_state"),
-        )
+        if memory_producing is not None:
+            history = _load_tail_for_source_conversation(
+                conversation_id=cid, user_id=user_id, soul_id=soul_id, since_cursor=cursor,
+                recent_fallback_messages=0, storage_dir=storage, hermes_home_path=hermes,
+                sessions_index_path=sessions, state_db_path=channels, min_timestamp=floor,
+                import_state=state.get("import_state"),
+            )
     except Exception as exc:
         if not _cross_history._whatsapp_source_unavailable(cid, exc):
             raise

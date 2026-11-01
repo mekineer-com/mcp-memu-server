@@ -3662,6 +3662,40 @@ def test_retry_reconstructs_quiet_and_tail_context_under_captured_policy(monkeyp
     assert any(row["source_conversation_id"] == "replika:tail" and row["memorize_chat"] is False for row in result["conversation"])
 
 
+@pytest.mark.parametrize("live,captured", [(True, None), (False, None), (False, True), (True, False), (None, None)])
+def test_retry_anchor_uses_one_policy_for_cursor_and_filing(tmp_path, monkeypatch, live, captured):
+    scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
+    cid = "whatsapp:dm:19990000001"
+    main._write_conversation_state(cid, **scope, updates={
+        "memorize_chat": not bool(live), "digest_cursor": 0,
+        "last_memorize_at": "2026-01-01T00:00:00+00:00",
+        "rolling_summary_cursor_id": 2, "rolling_summary": "Earlier background context",
+    })
+    (tmp_path / "memu.json").write_text(json.dumps({"whatsapp": {"channels": {
+        "19990000001@s.whatsapp.net": {"policy": "excluded" if live is None else "full", "memorize": bool(live)},
+    }}}))
+    monkeypatch.setattr(main, "_resolve_cross_source_paths", lambda: (tmp_path, tmp_path, None, None))
+    expected = live if captured is None else captured
+    seen = []
+
+    def source(**kwargs):
+        assert expected is not None, "Excluded anchor must not read its source"
+        seen.append(kwargs["since_cursor"])
+        return [{"role": "user", "content": f"Fictional row {index}", "source_message_id": f"id-{index}",
+                 "source_conversation_index": index, "received_at": "2026-01-01T12:00:00+00:00"}
+                for index in range(1, 4) if index > kwargs["since_cursor"]]
+
+    monkeypatch.setattr(main, "_load_tail_for_source_conversation", source)
+    failure = {"targets": {}, "filing_policy": {} if captured is None else {cid: captured}}
+    result = main._saved_memorize_payload(cid, **scope, failure=failure)
+    if expected is None:
+        assert result is None and seen == []
+    else:
+        assert seen == [0 if expected else 2]
+        assert [row["source_conversation_index"] for row in result["conversation"]] == ([1, 2, 3] if expected else [3])
+        assert all(row["memorize_chat"] is expected for row in result["conversation"])
+
+
 def test_build_cross_conversation_payload_preserves_background_cursor_semantics(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
