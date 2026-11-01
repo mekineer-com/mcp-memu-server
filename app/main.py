@@ -5035,7 +5035,7 @@ async def conversation_turn_undo(
                 svc = _get_service_from_payload({"user": {"user_id": uid, "soul_id": soul_id}})
             except Exception as exc:
                 cleanup_failures.extend(f"{memory_id}: {exc}" for memory_id in annulment_memory_ids)
-                logger.error("conversation_turn_undo: cleanup service unavailable", exc_info=True)
+                logger.error("conversation_turn_undo: cleanup service unavailable for %s", annulment_memory_ids, exc_info=True)
             else:
                 for memory_id in annulment_memory_ids:
                     try:

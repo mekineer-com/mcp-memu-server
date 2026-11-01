@@ -726,6 +726,22 @@ async def test_turn_undo_restores_state_before_best_effort_reflection_cleanup(
     assert "missing group member" in out["cleanup_warning"]
     assert len(writes) == 1
 
+    writes.clear()
+    caplog.clear()
+    monkeypatch.setattr(
+        main, "_get_service_from_payload",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("cleanup unavailable")),
+    )
+    with caplog.at_level(logging.ERROR):
+        out = await main.conversation_turn_undo(
+            "chat",
+            {"user": {"user_id": "Fictional User", "soul_id": "Fictional Soul"}, "turn_id": snapshot["turn_id"]},
+        )
+    assert out["status"] == "restored" and len(writes) == 1
+    assert "memory-1" in out["cleanup_warning"] and "memory-2" in out["cleanup_warning"]
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "memory-1" in messages and "memory-2" in messages
+
     snapshot.pop("annulment_memory_ids")
     monkeypatch.setattr(
         main,
