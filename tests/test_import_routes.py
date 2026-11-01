@@ -203,6 +203,79 @@ async def test_import_wait_survives_batches_and_hands_off_to_saved_cross_chat(mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("saved_policy", [None, True])
+async def test_handoff_preparation_failure_preserves_policy_through_retry(tmp_path, monkeypatch, saved_policy):
+    from app.services import import_routes
+
+    scoped = {"user_id": "TestOwner", "soul_id": "ImportSoul"}
+    trigger, quiet, background = "chat:primary", "chat:quiet", "chat:background"
+    source = tmp_path / "imports.db"
+    monkeypatch.setattr(conversation_sources, "import_source_path", lambda: source)
+    rows, _, _ = chat_import.normalize_messages([
+        {"role": "user", "content": "Fictional past input", "timestamp": "2025-01-01"},
+    ])
+    import_cid = chat_import.store_upload(
+        source, **scoped, label="TestApp", messages=rows, history_count=1,
+    )["conversation_id"]
+    marker = main._memorize_lock_key(**scoped)
+    monkeypatch.setattr(main, "_FORCED_MEMORIZE_INFLIGHT", {marker: False})
+    monkeypatch.setattr(main, "_FORCED_MEMORIZE_RECHECK", {})
+    monkeypatch.setattr(main, "_CONSOLIDATION_RUNNING", {})
+    main._write_conversation_state(import_cid, **scoped, updates={"import_state": {
+        "history_end_index": 1, "memorize_cursor": 0, "pending_segment_ids": [],
+        "stage": "complete", "error": None, "ordinary_waiting": trigger,
+    }})
+    main._write_conversation_state(trigger, **scoped, updates={})
+    main._write_conversation_state(quiet, **scoped, updates={
+        "memorize_chat": False, "rolling_summary": "Fictional quiet summary",
+        "rolling_summary_cursor_id": 0,
+    })
+    main._write_conversation_state(background, **scoped, updates={"memorize_chat": False})
+    for cid in (trigger, quiet, background):
+        conversation_sources.persist_sillytavern_history_snapshot(
+            storage_dir=main._get_storage_dir(main._CONFIG), **scoped, conversation_id=cid,
+            history=[{"role": "user", "content": f"Fictional input from {cid}",
+                      "received_at": "2026-01-01T12:00:00Z"}],
+        )
+
+    prepared = []
+    def refuse_service(payload, **_kwargs):
+        prepared.append(payload)
+        if len(prepared) == 1 and saved_policy is not None:
+            # A saved policy appearing after preparation must beat the prepared flags.
+            main._write_conversation_state(trigger, **scoped, updates={"memorize_failure": {
+                "conversation_id": trigger, "paused": True, "error": "Earlier captured policy",
+                "targets": payload["_final_cursors"], "filing_policy": {quiet: saved_policy},
+            }})
+        raise HTTPException(status_code=500, detail="Fictional service preparation failure")
+    monkeypatch.setattr(main, "_get_service_from_payload", refuse_service)
+    await import_routes.run_waiting_memorize(main, scoped=scoped, import_cid=import_cid)
+    assert len(prepared) == 1
+    assert quiet in prepared[0]["_background_rolling_summaries"]
+    assert quiet not in prepared[0]["_final_cursors"]
+    failure = main._paid_work_state(**scoped)["memorize_failure"]
+    assert "Fictional service preparation failure" in failure["error"]
+    assert failure["filing_policy"] == {trigger: True, background: False, quiet: saved_policy is True}
+    assert quiet not in failure["targets"] and failure["paused"]
+
+    main._write_conversation_state(quiet, **scoped, updates={"memorize_chat": True})
+    main._write_conversation_state(background, **scoped, updates={"memorize_chat": True})
+    tasks = main.BackgroundTasks()
+    assert (await main.retry_memorize(**scoped, background_tasks=tasks))["status"] == "accepted"
+    await tasks()
+    assert len(prepared) == 2
+    retried = prepared[1]
+    assert (quiet in retried["_background_rolling_summaries"]) is (saved_policy is None)
+    assert [row["memorize_chat"] for row in retried["conversation"]
+            if row["source_conversation_id"] == quiet] == ([] if saved_policy is None else [True])
+    assert [row["memorize_chat"] for row in retried["conversation"]
+            if row["source_conversation_id"] == background] == [False]
+    assert main._paid_work_state(**scoped)["memorize_failure"]["filing_policy"] == failure["filing_policy"]
+    assert main._soul_import_state(**scoped)[1]["ordinary_waiting"] == trigger
+    assert marker not in main._FORCED_MEMORIZE_INFLIGHT
+
+
+@pytest.mark.asyncio
 async def test_handoff_controls_follow_import_then_consolidation_before_memorize():
     scoped = {"user_id": "TestOwner", "soul_id": "ImportSoul"}
     cid, trigger = "import:dm:priority", "chat:trigger"

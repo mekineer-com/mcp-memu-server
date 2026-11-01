@@ -148,6 +148,12 @@ async def run_waiting_memorize(runtime: Any, *, scoped: dict, import_cid: str | 
                 "error": "Memorize interrupted. Retry required." if isinstance(exc, asyncio.CancelledError)
                          else f"Memorize failed: {exc}"[:300],
                 "targets": (failure or {}).get("targets") or (payload or {}).get("_final_cursors") or {},
+                "filing_policy": {
+                    **{source: target.get("memory_producing", True)
+                       for source, target in (payload or {}).get("_final_cursors", {}).items()},
+                    **{source: False for source in (payload or {}).get("_background_rolling_summaries", {})},
+                    **((failure or {}).get("filing_policy") or {}),
+                },
         }})
         if isinstance(exc, asyncio.CancelledError):
             raise
