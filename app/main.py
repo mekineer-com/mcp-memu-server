@@ -4785,7 +4785,6 @@ async def conversation_turn(
         publish_reply = _TURN_REPLY_PUBLISHER.get()
         if not dry_run and publish_reply is not None:
             publish_reply(turn_contract)
-            _TURN_REPLY_PUBLISHER.set(None)  # Continuation/APImw tasks must not inherit this wake's publisher.
         turn_annulment_ids = [
             row["intention_id"]
             for row in normalized_annulments
