@@ -146,7 +146,7 @@ async def run_waiting_memorize(runtime: Any, *, scoped: dict, import_cid: str | 
                 **(failure or {}),
                 "conversation_id": (failure or {}).get("conversation_id") or cid, "paused": True,
                 "error": "Memorize interrupted. Retry required." if isinstance(exc, asyncio.CancelledError)
-                         else f"Memorize failed: {exc}"[:300],
+                         else f"Memorize failed: {str(exc) or type(exc).__name__}"[:300],
                 "targets": (failure or {}).get("targets") or (payload or {}).get("_final_cursors") or {},
                 "filing_policy": memorize_endpoint.captured_filing_policy(
                     (payload or {}).get("_final_cursors") or {},

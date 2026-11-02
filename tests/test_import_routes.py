@@ -2,6 +2,7 @@ import asyncio
 import json
 import sqlite3
 import sys
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -311,8 +312,14 @@ def test_import_interruption_marker_only_pauses_when_not_running(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fail_handoff", [False, True])
-async def test_real_import_completion_memorizes_current_messages_across_chats(tmp_path, monkeypatch, fail_handoff):
+@pytest.mark.parametrize(("error", "message", "expected"), [
+    (None, "", None),
+    (ValueError, "Fictional ordinary extraction failure", "Memorize failed: Fictional ordinary extraction failure"),
+    (TimeoutError, "", "Memorize failed: TimeoutError"),
+    (asyncio.CancelledError, "", "Memorize interrupted. Retry required."),
+])
+async def test_real_import_completion_memorizes_current_messages_across_chats(tmp_path, monkeypatch, error, message, expected):
+    fail_handoff = error is not None
     source = tmp_path / "imports.db"
     scoped = {"user_id": "TestOwner", "soul_id": "ImportSoul"}
     monkeypatch.setattr(conversation_sources, "import_source_path", lambda: source)
@@ -337,8 +344,8 @@ async def test_real_import_completion_memorizes_current_messages_across_chats(tm
         async def extract(self, **kwargs):
             messages = [row for segment in kwargs["segments"] for row in json.loads(segment["raw_text"])]
             calls.append([row["content"] for row in messages])
-            if len(calls) == 2 and fail_handoff:
-                raise ValueError("Fictional ordinary extraction failure")
+            if len(calls) in {2, 3} and fail_handoff:
+                raise error(message) if message else error()
             return [{"memory_item_ids": []} for _ in kwargs["segments"]]
     monkeypatch.setattr(main, "_get_service_from_payload", lambda _, **_kwargs: Service())
     monkeypatch.setattr(consolidation, "_prepare_dossier_consolidation_prompts", lambda *_a, **_kw:
@@ -369,7 +376,8 @@ async def test_real_import_completion_memorizes_current_messages_across_chats(tm
     assert main._soul_import_state(**scoped)[1]["ordinary_waiting"] == later_trigger
     assert (await main.diag_memorize_pending(**scoped))["retry_operation"] == "import"
     assert (await _endpoint("/imports/process")(request)).status_code == 202
-    await asyncio.gather(*list(main._BACKGROUND_TASKS))
+    with pytest.raises(asyncio.CancelledError) if error is asyncio.CancelledError else nullcontext():
+        await asyncio.gather(*list(main._BACKGROUND_TASKS))
     assert calls == [["Past story"], ["Current imported story", "Current other chat", "Current second chat"]]
     imported = main._soul_import_state(**scoped)[1]
     assert imported["stage"] == "complete" and bool(imported["ordinary_waiting"]) == fail_handoff
@@ -381,10 +389,22 @@ async def test_real_import_completion_memorizes_current_messages_across_chats(tm
     assert bool(echo_status["followup_error"]) == fail_handoff
     assert echo_status["import_state"]["stage"] == "complete" and echo_status["import_state"]["error"] is None
     if fail_handoff:
+        failure = main._paid_work_state(**scoped)["memorize_failure"]
+        tasks = main.BackgroundTasks()
+        await main.retry_memorize(**scoped, background_tasks=tasks)
+        with pytest.raises(asyncio.CancelledError) if error is asyncio.CancelledError else nullcontext():
+            await tasks()
+        assert len(calls) == 3 and calls[-1] == calls[1]
+        retried = main._paid_work_state(**scoped)["memorize_failure"]
+        assert retried["error"] == expected
+        assert failure == retried
+        assert _endpoint("/imports/status")(**scoped, label="TestApp")["followup_error"] == expected
+        assert main._soul_import_state(**scoped)[1]["ordinary_waiting"] == later_trigger
+        assert not main._FORCED_MEMORIZE_INFLIGHT
         tasks = main.BackgroundTasks()
         await main.retry_memorize(**scoped, background_tasks=tasks)
         await tasks()
-        assert len(calls) == 3 and calls[-1] == calls[1]
+        assert len(calls) == 4 and calls[-1] == calls[1]
         assert main._soul_import_state(**scoped)[1]["ordinary_waiting"] is None
         assert main._soul_activity_pause(**scoped) is None
         assert _endpoint("/imports/status")(**scoped, label="TestApp")["followup_error"] is None
