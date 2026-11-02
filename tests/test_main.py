@@ -10743,11 +10743,13 @@ def test_whatsapp_outbound_writes_never_create_missing_db(tmp_path, monkeypatch,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("annulment_error", [None, TimeoutError, sqlite3.OperationalError])
+@pytest.mark.parametrize("conversation_id", ["whatsapp:dm:fictional", "sillytavern:chat-1"])
 async def test_free_turn_chain_queues_whatsapp_outbound(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     annulment_error,
+    conversation_id,
 ) -> None:
     db_path = tmp_path / "fictional.db"
     monkeypatch.setattr(main, "_sqlite_current_path", lambda _user_id, _soul_id: db_path)
@@ -10778,7 +10780,7 @@ async def test_free_turn_chain_queues_whatsapp_outbound(
         service=_FakeSvc(),
         user_id="TestOwner",
         soul_id="TestSoul",
-        conversation_id="whatsapp:dm:fictional",
+        conversation_id=conversation_id,
         session_id="session-123",
         initial_reason="research",
         initial_contract={
@@ -10794,6 +10796,7 @@ async def test_free_turn_chain_queues_whatsapp_outbound(
     try:
         con.row_factory = sqlite3.Row
         rows = con.execute("SELECT * FROM whatsapp_pending_outbounds").fetchall()
+        activity_rows = con.execute("SELECT conversation_id, content FROM activity_messages").fetchall()
     finally:
         con.close()
 
@@ -10801,6 +10804,9 @@ async def test_free_turn_chain_queues_whatsapp_outbound(
     assert rows[0]["target"] == "private"
     assert rows[0]["target_conversation_id"] is None
     assert rows[0]["response_text"] == "I found something."
+    assert [(row["conversation_id"], row["content"]) for row in activity_rows] == [
+        ("activity:dm:Claude Code", "continued")
+    ]
     assert calls == [True] and marker not in main._FREE_TURN_INFLIGHT
     assert len(scheduled) == (0 if annulment_error else 1)
     if annulment_error:
@@ -10860,60 +10866,6 @@ async def test_free_turn_chain_extracts_json_contract_after_prose(
     assert rows[0]["target"] == "private"
     assert rows[0]["response_text"] == "Research is ready."
     assert any("extracted turn contract" in record.getMessage() for record in caplog.records)
-
-
-@pytest.mark.asyncio
-async def test_free_turn_chain_ignores_non_whatsapp_outbound(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    db_path = tmp_path / "SiriTest.db"
-    monkeypatch.setattr(main, "_sqlite_current_path", lambda _user_id, _soul_id: db_path)
-
-    class _FakeSvc(AnchorService):
-        async def chat(self, *_args, **_kwargs) -> str:
-            return (
-                '{"working_thought":null,"annulments":[],"rehearsal":"continued",'
-                '"response_target":"private","response":"I found something."}'
-            )
-
-        async def memorize(self, **_kwargs) -> dict[str, object]:
-            return {"ok": True}
-
-    try:
-        await main._run_free_turn_chain(
-            marker="u1::Siri",
-            service=_FakeSvc(),
-            user_id="u1",
-            soul_id="Siri",
-            conversation_id="sillytavern:chat-1",
-            session_id="session-123",
-            initial_reason="research",
-            initial_contract={
-                "response_target": "listen",
-                "response": "",
-                "rehearsal": "starting",
-            },
-            safe_payload={"timezone": "America/Lima"},
-            soul_card=None,
-        )
-    finally:
-        main._FREE_TURN_INFLIGHT.clear()
-
-    con = main._sqlite_connect(db_path)
-    try:
-        con.row_factory = sqlite3.Row
-        outbound_table = con.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'whatsapp_pending_outbounds'"
-        ).fetchone()
-        activity_rows = con.execute("SELECT conversation_id, content FROM activity_messages").fetchall()
-    finally:
-        con.close()
-
-    assert outbound_table is None
-    assert [(row["conversation_id"], row["content"]) for row in activity_rows] == [
-        ("activity:dm:Claude Code", "continued")
-    ]
 
 
 def test_free_turn_follow_up_payload_excludes_caller_timezone_and_runtime_overrides() -> None:

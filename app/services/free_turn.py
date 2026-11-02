@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sqlite3
 import uuid
 from collections.abc import Callable, Mapping
@@ -107,14 +108,15 @@ def _turn_generation_metadata(service: Any) -> dict[str, str]:
 def _queue_free_turn_reply(
     contract: dict[str, Any], *, user_id: str, soul_id: str, conversation_id: str,
     metadata: dict[str, Any], insert_whatsapp_outbound: Callable[..., str],
-    non_whatsapp_private: bool = False,
 ) -> str | None:
     target = str(contract.get("response_target") or "").strip().lower()
     response = str(contract.get("response") or "").strip()
     whatsapp = conversation_id.startswith("whatsapp:")
-    media_path = (str(contract.get("attachment") or "").strip() or None) if whatsapp else None
-    if (target not in {"respond", "private"} or not (response or media_path)
-            or (not whatsapp and not non_whatsapp_private)):
+    media_path = str(contract.get("attachment") or "").strip() or None
+    if media_path and not whatsapp:
+        logging.getLogger(__name__).warning("free_turn: attachment dropped for non-WhatsApp conversation %s", conversation_id)
+        media_path = None
+    if target not in {"respond", "private"} or not (response or media_path):
         return None
     return insert_whatsapp_outbound(
         user_id=user_id, soul_id=soul_id, origin_conversation_id=conversation_id,
@@ -623,7 +625,7 @@ async def _run_free_turn_followup(
         def publish_reply(contract: dict[str, Any]) -> None:
             _queue_free_turn_reply(
                 contract, user_id=user_id, soul_id=soul_id, conversation_id=conversation_id,
-                insert_whatsapp_outbound=insert_whatsapp_outbound, non_whatsapp_private=True,
+                insert_whatsapp_outbound=insert_whatsapp_outbound,
                 metadata={
                     "source": "free_turn_follow_up",
                     "followup_id": followup_id,
