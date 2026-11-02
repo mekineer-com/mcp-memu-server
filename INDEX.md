@@ -114,7 +114,7 @@ mcp-memu-server/
 | `/integration/atomic/canvas-source` | GET/POST | Canvas source: all memories + categories; POST accepts `atom_ids[]` for subset rebuilds |
 | `/integration/atomic/neighborhood/{item_id}` | GET | Cosine-similar memory neighborhood |
 | `/integration/atomic/similar/{item_id}` | GET | Pure cosine-similarity graph (no DB expansion) |
-| `/integration/atomic/search` | GET | Read-only exact-`M#`/FTS/vector search with optional memory-only and pre-limit entity/dossier exclusions |
+| `/integration/atomic/search` | GET | Read-only exact-`M#`/FTS/vector search with optional memory-only and pre-limit entity/dossier exclusions; optional `threshold` filters only cosine candidates, leaving lexical/exact hits and omitted-threshold behavior unchanged |
 | `/integration/whatsapp/outbounds/claim` | POST | Claim queued WhatsApp replies/attachments for delivery |
 | `/integration/whatsapp/outbounds/mark` | POST | Mark a claimed WhatsApp outbound sent or failed using its exact returned `claimed_at`; stale claims receive 409, missing claim evidence 400. Insert/mark never create a missing Soul DB |
 | `/integration/memu/retrieve` | POST | MCP retrieve wrapper |

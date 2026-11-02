@@ -1209,7 +1209,8 @@ async def test_atomic_memory_search_threads_scope_and_since_days(monkeypatch: py
         user_id="TestOwner",
         soul_id="TestSoul",
         limit=3,
-        mode="keyword",
+        mode="hybrid",
+        threshold=0.3,
         since_days=7,
         memory_only=True,
         exclude_entity_id="entity-1",
@@ -1221,7 +1222,8 @@ async def test_atomic_memory_search_threads_scope_and_since_days(monkeypatch: py
         "query": "sushi",
         "where": {"user_id": "TestOwner", "soul_id": "TestSoul"},
         "limit": 3,
-        "mode": "keyword",
+        "mode": "hybrid",
+        "threshold": 0.3,
         "since_days": 7,
         "memory_only": True,
         "exclude_entity_id": "entity-1",
@@ -1231,6 +1233,7 @@ async def test_atomic_memory_search_threads_scope_and_since_days(monkeypatch: py
     captured.clear()
     await _route_endpoint("atomic_memory_search")(q="plain", user_id="TestOwner", soul_id="TestSoul")
     assert captured["memory_only"] is False
+    assert captured["threshold"] is None
     assert captured["exclude_entity_id"] is None
     assert captured["exclude_category_id"] is None
 
