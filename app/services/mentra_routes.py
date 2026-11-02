@@ -2016,7 +2016,6 @@ def register_mentra_routes(
             "conversation_id": conversation_sources.MENTRA_CONVERSATION_ID,
         }
         service = get_service_from_scope(scope)
-        resource_root = get_resource_storage_dir().resolve()
         resource_scope = {"user_id": body.user_id, "soul_id": body.soul_id}
         task_key = (body.user_id, body.soul_id, media_ref)
         pending = _image_finalize_tasks.get(task_key)
@@ -2074,9 +2073,6 @@ def register_mentra_routes(
             memorize_inflight[marker] = None
             try:
                 current_service = get_service_from_scope(scope)
-                if (current_service._storage_fingerprint != service._storage_fingerprint
-                        or get_resource_storage_dir().resolve() != resource_root):
-                    raise RuntimeError("Photo filing storage changed while waiting; original receipt retained")
                 record["status"] = "running"
                 _write_photo_filing(path, record)
                 result = await current_service.memorize(

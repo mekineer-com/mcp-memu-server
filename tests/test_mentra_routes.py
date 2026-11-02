@@ -158,7 +158,6 @@ def _session_app(
 
         def __init__(self):
             self.photo_model = calls.get("photo_model", "original")
-            self._storage_fingerprint = copy.deepcopy(calls.get("service_storage"))
 
         async def ensure_dossier_anchors(self, scope: dict[str, str]) -> dict[str, Any]:
             calls["anchors"] = dict(scope)
@@ -336,7 +335,7 @@ def _session_app(
         save_actual_annulments=save_annulments,
         prepare_auto_memorize=prepare,
         schedule_auto_memorize=schedule,
-        get_resource_storage_dir=lambda: calls.get("resource_storage_dir", tmp_path / "resources"),
+        get_resource_storage_dir=lambda: tmp_path / "resources",
         background_tasks=calls["background_tasks"],
         memorize_lock_key=main._memorize_lock_key,
         memorize_inflight=main._FORCED_MEMORIZE_INFLIGHT,
@@ -4076,7 +4075,7 @@ def test_interrupted_photo_filing_recovers_on_rediscovery(
     assert len(restored["image_memorize"]) == 1
 
 
-@pytest.mark.parametrize("change", ["settings", "storage", "media", "drain"])
+@pytest.mark.parametrize("change", ["settings", "drain"])
 def test_queued_photo_waits_for_pause_clear_without_blocking_shutdown(monkeypatch, tmp_path, change):
     draining = False
     client, calls, _ = _session_app(monkeypatch, tmp_path, is_draining=lambda: draining)
@@ -4114,24 +4113,14 @@ def test_queued_photo_waits_for_pause_clear_without_blocking_shutdown(monkeypatc
                     draining = True
                 else:
                     calls["photo_model"] = "corrected"
-                    if change == "storage":
-                        calls["service_storage"] = {"path": "replacement.db"}
-                    elif change == "media":
-                        calls["resource_storage_dir"] = tmp_path / "replacement-resources"
                     calls.pop("pause_reason")  # Successful launcher Retry clears this predicate.
                 release.set()
-                if change in {"storage", "media"}:
-                    with pytest.raises(RuntimeError, match="Photo filing storage changed"):
-                        await asyncio.wait_for(asyncio.shield(task), 1)
-                else:
-                    await asyncio.wait_for(asyncio.shield(task), 1)
+                await asyncio.wait_for(asyncio.shield(task), 1)
                 await sleep(0)
                 assert calls["image_models"] == (["original", "corrected"] if change == "settings" else ["original"])
-                assert json.loads(path.read_text())["status"] == {
-                    "drain": "queued", "storage": "failed", "media": "failed", "settings": "complete",
-                }[change]
+                assert json.loads(path.read_text())["status"] == ("queued" if change == "drain" else "complete")
                 assert not calls["background_tasks"] and not mentra_routes._image_finalize_tasks
-                assert bool(calls["background_errors"]) is (change in {"storage", "media"})
+                assert not calls["background_errors"]
                 assert (error_key in mentra_routes._image_finalize_errors) is (change != "settings")
             finally:
                 release.set()
