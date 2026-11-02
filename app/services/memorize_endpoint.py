@@ -820,7 +820,7 @@ async def run_memorize_segments(
         return terminal_result != "cancelled"
     except (Exception, asyncio.CancelledError) as exc:
         error = ("Memorize interrupted. Retry required." if isinstance(exc, asyncio.CancelledError)
-                 else f"Memorize failed: {exc}"[:300])
+                 else f"Memorize failed: {str(exc) or type(exc).__name__}"[:300])
         try:
             if historical and conversation_id:
                 ctx.write_conversation_state(conversation_id, user_id=uid, soul_id=soul_id,

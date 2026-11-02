@@ -1063,9 +1063,13 @@ async def test_active_rewind_ceiling_survives_regrowth_and_committed_progress(tm
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+@pytest.mark.parametrize(("error", "message", "expected"), [
+    (RuntimeError, "disposable rollback", "Memorize failed: disposable rollback"),
+    (TimeoutError, "", "Memorize failed: TimeoutError"),
+    (asyncio.CancelledError, "", "Memorize interrupted. Retry required."),
+])
 @pytest.mark.parametrize("historical", [False, True])
-async def test_rolled_back_job_does_not_publish_processed_rows(tmp_path, error, historical):
+async def test_rolled_back_job_does_not_publish_processed_rows(tmp_path, error, message, expected, historical):
     key = main_module._memorize_lock_key("TestOwner", "TestSoul")
     progress = {}
     rows = [{"role": "user", "content": "uncommitted text", "source_conversation_id": "chat:frozen",
@@ -1085,7 +1089,7 @@ async def test_rolled_back_job_does_not_publish_processed_rows(tmp_path, error, 
             def abort(session, url, ids):
                 original(session, url, ids)
                 assert "_processed_rows" not in progress[key]
-                raise error() if error is asyncio.CancelledError else error("disposable rollback")
+                raise error(message) if message else error()
             kwargs["on_segment_saved"] = abort
             return await super().memorize_segments_batch(**kwargs)
 
@@ -1107,8 +1111,7 @@ async def test_rolled_back_job_does_not_publish_processed_rows(tmp_path, error, 
     else:
         assert saved["memorize_failure"]["targets"]["chat:frozen"]["cursor"] == 99
         reason = saved["memorize_failure"]["error"]
-    assert reason == ("Memorize interrupted. Retry required." if error is asyncio.CancelledError
-                      else "Memorize failed: disposable rollback")
+    assert reason == expected
     assert saved["pending_segment_ids"] == []
 
 
