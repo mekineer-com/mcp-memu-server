@@ -103,6 +103,7 @@ def _apimw_retrieval_config(payload: dict[str, Any], top_k: int) -> dict[str, An
     config = dict(payload.get("retrieve_config")) if isinstance(payload.get("retrieve_config"), dict) else {}
     item = dict(config.get("item")) if isinstance(config.get("item"), dict) else {}
     config["item"] = {**item, "top_k": max(1, int(top_k))}
+    config["resource"] = {"top_k": 0}  # APImw consumes items, not sensory candidates.
     return config
 
 

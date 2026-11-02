@@ -12,6 +12,7 @@ from tests import AnchorService, SavedBatchService
 from app.services import apimw, conversation_sources
 from app import procedural
 from fastapi import HTTPException
+from memu.app.retrieve import RetrieveMixin
 from memu.database.models import Triple
 
 
@@ -271,6 +272,7 @@ async def test_st_apimw_captures_srmm_and_reflection_with_admission_top_k(monkey
     monkeypatch.setattr(main, "_APIMW_INFLIGHT", set())
     entered, release = asyncio.Event(), asyncio.Event()
     services, calls, persisted = [], [], []
+    resource_reads, embedded = [], []
     path = main._sqlite_current_path(**scope)
     monkeypatch.setitem(main._CONFIG, "claude_code", cli)
     monkeypatch.setitem(main._CONFIG, "apimw_test_model", "captured")
@@ -278,12 +280,22 @@ async def test_st_apimw_captures_srmm_and_reflection_with_admission_top_k(monkey
     monkeypatch.setitem(main._CONFIG, "apimw_test_k", 17)
     monkeypatch.setattr(main, "_apimw_random_count_from_cfg", lambda _cfg: 0)
 
-    class Service(AnchorService):
+    class Service(AnchorService, RetrieveMixin):
         def __init__(self, operation, payload):
             self.operation = operation
             self.model = main._CONFIG["apimw_test_model"]
             self._claude_code = cli if operation in {"retrieve", "other_reply"} else False
-            self.retrieve_config = SimpleNamespace(item=SimpleNamespace(top_k=payload.get("retrieve_config", {}).get("item", {}).get("top_k")))
+            config = payload.get("retrieve_config", {})
+            self.retrieve_config = SimpleNamespace(
+                item=SimpleNamespace(top_k=config.get("item", {}).get("top_k")),
+                resource=SimpleNamespace(top_k=config.get("resource", {}).get("top_k", 5)),
+            )
+            self._resource_caption_embedding_cache = {}
+            self._select_embedding_client = lambda _context: self
+
+        async def embed(self, texts):
+            embedded.append(texts)
+            return [[1.0, 0.0] for _ in texts]
 
         def list_active_dossiers(self, _scope):
             return []
@@ -319,7 +331,25 @@ async def test_st_apimw_captures_srmm_and_reflection_with_admission_top_k(monkey
         assert payload["force_retrieve"] is True
         entered.set()
         await release.wait()
-        return {"result": {"items": []}}
+
+        def list_resources(where):
+            resource_reads.append(where)
+            return {"photo": SimpleNamespace(modality="image", embedding=[1.0, 0.0], caption="target")}
+
+        state = {
+            "needs_retrieval": True,
+            "visual_memory_query": "target",
+            "new_message": payload["query"],
+            "where": scope,
+            "store": SimpleNamespace(
+                resource_repo=SimpleNamespace(list_resources=list_resources),
+                memory_category_repo=SimpleNamespace(list_categories=lambda _where: {}),
+                memory_item_repo=SimpleNamespace(list_items=lambda *_args, **_kwargs: {}),
+            ),
+        }
+        await service._rag_item_sufficiency(state, None)
+        await service._rag_recall_resources(state, None)
+        return {"result": service._rag_build_context(state, None)["response"]}
 
     async def persist(service, **kwargs):
         assert kwargs["database_identity"] == apimw._apimw_database_identity(path)
@@ -338,7 +368,7 @@ async def test_st_apimw_captures_srmm_and_reflection_with_admission_top_k(monkey
     monkeypatch.setattr(main, "_set_background_error", lambda *_a, **_kw: pytest.fail("APImw unexpectedly failed"))
     payload = {"user": scope, "message": "Inspect a fictional garden.",
                "llm_profiles": {"default": {"chat_model": "old-reply"}}, "claude_code": not cli,
-               "retrieve_config": {"item": {"top_k": 1}, "category": {"top_k": 5}}}
+               "retrieve_config": {"item": {"top_k": 1}, "category": {"top_k": 5}, "resource": {"top_k": 3}}}
     payload.update({"self_turn_directive": "Inspect the garden privately"} if self_turn else {"srmm": "config"})
     original = deepcopy(payload)
     before = set(main._BACKGROUND_TASKS)
@@ -360,3 +390,5 @@ async def test_st_apimw_captures_srmm_and_reflection_with_admission_top_k(monkey
     assert persisted == [services[1]]
     assert payload == original
     assert not main._APIMW_INFLIGHT
+    assert resource_reads == []
+    assert embedded == []
