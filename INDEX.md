@@ -190,9 +190,9 @@ Mentra Start accepts optional `model`: exactly `gemini-3.8-live` or
 including custom IDs; an explicit choice needs no configured model and never
 edits config. Start returns the resolved model; the lease pins token renewal.
 Only the exact Thinking model adds `generationConfig.thinkingConfig.thinkingLevel: LOW`.
-Status exposes nullable `configured_model` as information; Start remains
-authoritative for the active model. A missing configured model alone does not
-degrade status, because the phone may supply its choice.
+Status exposes nullable `configured_model` and reports degraded configuration
+when it is missing. Start remains authoritative for the active model and still
+accepts an explicit choice without a configured default.
 Optional strict boolean `vision` selects the approved combined photo-selection/
 live-frame starter. Omission/false preserves Audio instructions. The lease pins
 the resulting instruction through token renewal; six tools and protocol stay unchanged.
