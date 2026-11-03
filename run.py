@@ -6,7 +6,7 @@ Design goals (for your setup):
 - Server reads *all* paths (memu path, sqlite/resources, host/port) from config.json.
 - Optional: run the server using a different Python (e.g. memu's own venv). We therefore do NOT
   auto-reexec into .venv unless explicitly requested.
-- Write a pidfile so the plugin can stop/restart the server reliably.
+- Write a pidfile for the single-instance guard and launcher adoption.
 """
 
 from __future__ import annotations

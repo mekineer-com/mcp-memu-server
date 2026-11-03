@@ -125,7 +125,7 @@ The stored embedding profile is managed by OpenAlma and is not a user setting.
 | `listen.host` | `"127.0.0.1"` | HTTP bind address. |
 | `listen.port` | `8099` | HTTP port. |
 | `python.force_venv` | `false` | Re-execute through `mcp-memu-server/.venv` when starting via `run.py`. |
-| `python.executable` | `""` | Reserved compatibility setting; `run.py` currently uses the running interpreter or local venv. |
+| `python.executable` | `""` | Interpreter preferred by the ST plugin when spawning the server; `run.py` itself uses the running interpreter or local venv. |
 | `pid_file` | `.memu-server.pid` in the server directory | PID file used for single-instance lifecycle control. |
 
 ## `memorize`
