@@ -95,8 +95,8 @@ the same merge/publication/state/eligibility path as active-lease append. After
 anchor preparation, recovered original sitting/sequence IDs publish under the
 Soul lock before state/history rendering and token minting. That synchronous
 publication/context section has no provider await; ordinary Start retains its
-existing lock admission. Recovery acknowledgment names the submitted old sitting
-and last submitted sequence, not an unrelated global history maximum. Mint or
+existing lock admission. Both publication paths acknowledge the last submitted
+sequence; recovery also names its original sitting. Mint or
 response failure does not roll back published rows; exact replay repairs partial
 publication and state saves. Conflicting backups never overwrite stored rows.
 Phone journal preparation and acknowledgment consumption remain client-owned;
@@ -138,8 +138,9 @@ Reply entry validates identity selectors with the same resolver as retrieval,
 before reading a Soul or calling a provider. Anchor enrichment normalizes the
 identity-context role like the engine without changing caller-authored queries.
 Fixed Atomic/Iris context timing and intentional exclusions are unchanged.
-Iris working-state writes use the existing reply lock and recheck the sitting and
-pause before saving. Intention preparation and lock admission share one 25-second
+Iris working-state writes use the existing reply lock and recheck the sitting,
+pause and targeted intention text before saving. Intention preparation and lock
+admission share one 25-second
 asynchronous deadline; a preparation/admission timeout is definitely unsaved, not
 an ambiguous write result. Synchronous persistence still runs to completion.
 Thoughts retain the shared 600-character cap and report truncation explicitly.

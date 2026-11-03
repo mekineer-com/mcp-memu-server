@@ -793,9 +793,6 @@ async def _mint_gemini_token(
         "contextWindowCompression": {"slidingWindow": {}},
         "historyConfig": {},
     }
-    # Gemini 3.8 removed this setting; sending it closes on the first audio input.
-    if model not in ("gemini-3.8-live", "gemini-3.8-live-extended-thinking"):
-        setup["generationConfig"]["enableAffectiveDialog"] = True
     if model == "gemini-3.8-live-extended-thinking":
         setup["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "LOW"}
     body = json.dumps(
@@ -1317,11 +1314,19 @@ def register_mentra_routes(
         return {
             "ok": True,
             "conversation_id": conversation_id,
-            "ack_sequence": _next_transcript_sequence(merged) - 1,
+            "ack_sequence": events[-1].sequence,
             "accepted": accepted,
             "duplicates": duplicates,
             "memorize_check_queued": memorize_check_queued,
         }
+
+    def require_unpaused(user_id: str, soul_id: str) -> None:
+        reason = get_activity_pause(user_id, soul_id)
+        if reason:
+            raise HTTPException(status_code=409, detail={
+                "code": "soul_paused", "soul_id": soul_id,
+                "message": f"{soul_id} is paused. Retry in OpenAlma launcher.", "reason": reason,
+            })
 
     @app.post("/integration/mentra/session/start", tags=["integration"])
     async def mentra_session_start(request: Request) -> dict[str, Any]:
@@ -1332,16 +1337,8 @@ def register_mentra_routes(
         timings: dict[str, int] = {}
         scope = {"user_id": body.user_id, "soul_id": body.soul_id}
 
-        def require_unpaused() -> None:
-            reason = get_activity_pause(body.user_id, body.soul_id)
-            if reason:
-                raise HTTPException(status_code=409, detail={
-                    "code": "soul_paused", "soul_id": body.soul_id,
-                    "message": f"{body.soul_id} is paused. Retry in OpenAlma launcher.", "reason": reason,
-                })
-
         await photo_filings(body.user_id, body.soul_id, recover=True)
-        require_unpaused()
+        require_unpaused(body.user_id, body.soul_id)
 
         def record_failure(exc: Exception) -> None:
             if record_call is not None:
@@ -1420,15 +1417,15 @@ def register_mentra_routes(
 
             async with (get_soul_lock(body.user_id, body.soul_id) if body.recovery is not None else nullcontext()):
                 if body.recovery is not None:
-                    _publish_transcript_events(
+                    published = _publish_transcript_events(
                         user_id=body.user_id, soul_id=body.soul_id,
                         sitting_id=body.recovery.sitting_id, events=body.recovery.events, recovery=True,
                     )
                     recovery_ack = {
                         "sitting_id": body.recovery.sitting_id,
-                        "ack_sequence": body.recovery.events[-1].sequence,
+                        "ack_sequence": published["ack_sequence"],
                     }
-                    require_unpaused()
+                    require_unpaused(body.user_id, body.soul_id)
 
                 phase_started = time.monotonic()
                 try:
@@ -1501,7 +1498,7 @@ def register_mentra_routes(
                         raise HTTPException(
                             status_code=409, detail="Another Mentra session is active"
                         )
-                    require_unpaused()
+                    require_unpaused(body.user_id, body.soul_id)
                     if active:
                         _transcript_conflicts.pop((active.user_id, lease_key, active.sitting_id), None)
                         _image_finalize_errors.pop((active.user_id, lease_key, active.sitting_id), None)
@@ -1637,12 +1634,7 @@ def register_mentra_routes(
             soul_id=body.soul_id, user_id=body.user_id, sitting_id=sitting_id
         )
         require_owner(get_config(), body.user_id)
-        reason = get_activity_pause(body.user_id, body.soul_id)
-        if reason:
-            raise HTTPException(status_code=409, detail={
-                "code": "soul_paused", "soul_id": body.soul_id,
-                "message": f"{body.soul_id} is paused. Retry in OpenAlma launcher.", "reason": reason,
-            })
+        require_unpaused(body.user_id, body.soul_id)
         if load_turn_state_and_soul_card is None:
             raise HTTPException(status_code=503, detail="Mentra working state is not configured")
 
@@ -1730,10 +1722,11 @@ def register_mentra_routes(
         service = get_service_from_scope({"user_id": body.user_id, "soul_id": body.soul_id})
         try:
             async with asyncio.timeout(_RECALL_TIMEOUT_SECONDS) as deadline:
+                intentions_before = validate_intentions(working_state(body).get("intentions_active", []))
                 try:
                     prepared = await prepare_annulment_memories(
                         svc=service,
-                        intentions_before=working_state(body).get("intentions_active", []),
+                        intentions_before=intentions_before,
                         annulments=[{
                             "intention_id": body.intention_id, "status": body.status, "note": body.note,
                         }],
@@ -1744,8 +1737,11 @@ def register_mentra_routes(
                     if not admitted:
                         return busy
                     current = validate_intentions(working_state(body).get("intentions_active", []))
-                    if not any(item["id"] == body.intention_id for item in current):
+                    intention = next((item for item in current if item["id"] == body.intention_id), None)
+                    if intention is None:
                         return {"ok": False, "status": "not_found", "message": "intention not found"}
+                    if intention not in intentions_before:
+                        return {"ok": False, "status": "conflict", "message": "Intention changed; read working state before trying again."}
                     memory_ids = save_actual_annulments(
                         service=service, user_id=body.user_id, soul_id=body.soul_id,
                         conversation_id=conversation_sources.MENTRA_CONVERSATION_ID,

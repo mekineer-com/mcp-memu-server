@@ -69,7 +69,7 @@ def _configured() -> dict[str, Any]:
         },
         "mentra": {
             "gemini_api_key": "permanent-secret",
-            "model": "gemini-2.5-flash-native-audio-preview-12-2025",
+            "model": "gemini-3.8-live",
             "voice": "Kore",
         }
     }
@@ -379,7 +379,7 @@ def test_mentra_status_reports_configuration_and_lease_state(
     key = config["mentra"].pop("gemini_api_key")
     assert client.get(path).json()["state"] == "degraded"
     config["mentra"]["gemini_api_key"] = key
-    config["mentra"]["model"] = "gemini-2.5-flash-native-audio-preview-12-2025"
+    config["mentra"]["model"] = "gemini-3.8-live"
     assert client.get(path).json()["state"] == "ready"
 
     sitting_id = client.post(
@@ -1230,7 +1230,7 @@ def test_start_builds_bounded_instruction_and_returns_only_client_contract(
         "next_transcript_sequence": 1,
         "recovery": None,
         "photo_work_protocol": "iris-photo-work-v2",
-        "model": "gemini-2.5-flash-native-audio-preview-12-2025",
+        "model": "gemini-3.8-live",
         "voice": "Kore",
         "ephemeral_token": "ephemeral-1",
         "websocket": {
@@ -1532,7 +1532,7 @@ def test_annulment_shares_one_deadline_with_lock_admission(monkeypatch, tmp_path
     assert calls["state_writes"] == [] and calls["memory_items"] == {}
 
 
-@pytest.mark.parametrize("change,expected", [("stop", 404), ("pause", 409), ("remove", 200), ("busy", 200)])
+@pytest.mark.parametrize("change,expected", [("stop", 404), ("pause", 409), ("remove", 200), ("busy", 200), ("reword", 200)])
 def test_annulment_rechecks_after_embedding(monkeypatch, tmp_path, change, expected):
     client, calls, _ = _session_app(monkeypatch, tmp_path)
     calls["working_state"]["intentions_active"] = [{"id": "learn-tides", "text": "Learn fictional tides."}]
@@ -1550,6 +1550,8 @@ def test_annulment_rechecks_after_embedding(monkeypatch, tmp_path, change, expec
                     calls["pause_reason"] = "Fictional pause during embedding."
                 elif change == "remove":
                     calls["working_state"]["intentions_active"] = []
+                elif change == "reword":
+                    calls["working_state"]["intentions_active"] = [{"id": "learn-tides", "text": "Study fictional coastlines."}]
                 else:
                     await calls["soul_lock"].acquire()
 
@@ -1563,6 +1565,9 @@ def test_annulment_rechecks_after_embedding(monkeypatch, tmp_path, change, expec
     assert response.status_code == expected
     if change in {"remove", "busy"}:
         assert response.json()["status"] == {"remove": "not_found", "busy": "busy"}[change]
+    if change == "reword":
+        assert response.json() == {"ok": False, "status": "conflict", "message": "Intention changed; read working state before trying again."}
+        assert calls["working_state"]["intentions_active"] == [{"id": "learn-tides", "text": "Study fictional coastlines."}]
     if change == "busy":
         calls["soul_lock"].release()
     assert len(calls["embeddings"]) == 1
@@ -1782,7 +1787,7 @@ def test_lease_resume_heartbeat_and_end_are_scoped(
     assert "Changed Category" not in calls["token"][-1]["system_instruction"]
     assert calls["token"][-1] == {
         "api_key": "permanent-secret",
-        "model": "gemini-2.5-flash-native-audio-preview-12-2025",
+        "model": "gemini-3.8-live",
         "voice": "Kore",
         "system_instruction": calls["token"][-2]["system_instruction"],
         "mode": "continuous",
@@ -4272,8 +4277,6 @@ def test_token_mint_uses_measured_constrained_wire(
         "responseModalities": ["AUDIO"],
         "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Kore"}}},
     }
-    if model not in ("gemini-3.8-live", "gemini-3.8-live-extended-thinking"):
-        generation["enableAffectiveDialog"] = True
     if model == "gemini-3.8-live-extended-thinking":
         generation["thinkingConfig"] = {"thinkingLevel": "LOW"}
     assert setup["generationConfig"] == generation
