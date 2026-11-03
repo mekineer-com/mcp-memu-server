@@ -3264,7 +3264,7 @@ def test_snapshot_finalize_shares_memory_claim_and_preserves_waiting_auto_memori
                 "caption_event_id": caption["event_id"],
             })
             assert response.json()["queued"] is True
-            task = mentra_routes._image_finalize_tasks[(scope["user_id"], scope["soul_id"], stored.json()["media_ref"])][1]
+            task = mentra_routes._image_finalize_tasks[(scope["user_id"], scope["soul_id"], stored.json()["media_ref"])][0]
             try:
                 await asyncio.sleep(0)
                 assert not started.is_set() and calls["image_memorize"] == []
@@ -3363,7 +3363,7 @@ def test_snapshot_finalize_keeps_reply_publication_available_and_photos_fifo(
                 if number == 1:
                     await asyncio.wait_for(started[0].wait(), 1)
             await asyncio.sleep(0)
-            tasks = [entry[1] for key, entry in mentra_routes._image_finalize_tasks.items()
+            tasks = [entry[0] for key, entry in mentra_routes._image_finalize_tasks.items()
                      if key[:2] == (scope["user_id"], scope["soul_id"])]
             assert len(tasks) == 3
             assert calls["background_tasks"] == set(tasks)
@@ -3374,7 +3374,7 @@ def test_snapshot_finalize_keeps_reply_publication_available_and_photos_fifo(
             for _ in range(2):
                 retry = await http.post("/integration/mentra/photos/fifo-2/retry", json=scope)
                 assert retry.json() == {"ok": True, "durable": True, "queued": True, "duplicate": True}
-                assert any(entry[1] is tasks[1] for entry in mentra_routes._image_finalize_tasks.values())
+                assert any(entry[0] is tasks[1] for entry in mentra_routes._image_finalize_tasks.values())
             assert len(calls["image_memorize"]) == 1
             conflict = await http.post(f"{base}/snapshot/finalize", json={
                 **payloads[1], "caption": captions[3]["content"], "caption_event_id": captions[3]["event_id"],
@@ -3455,7 +3455,7 @@ def test_snapshot_finalize_predecessor_outcomes_do_not_poison_other_photos(
                 })
                 assert response.json()["queued"] is True
                 key = (scope["user_id"], scope["soul_id"], stored.json()["media_ref"])
-                tasks.append(mentra_routes._image_finalize_tasks[key][1])
+                tasks.append(mentra_routes._image_finalize_tasks[key][0])
                 if number == 1:
                     await asyncio.wait_for(started.wait(), 1)
             await asyncio.sleep(0)
@@ -3511,21 +3511,26 @@ def test_snapshot_finalize_coalesces_completed_registered_future_until_cleanup(
             key = (scope["user_id"], scope["soul_id"], stored.json()["media_ref"])
             completed = asyncio.get_running_loop().create_future()
             completed.set_result(None)
-            mentra_routes._image_finalize_tasks[key] = (events[0]["content"], completed, sitting)
+            mentra_routes._image_finalize_tasks[key] = (completed, sitting)
             payload = {**scope, "image_id": "completed-photo", "caption": events[0]["content"],
                        "caption_event_id": events[0]["event_id"]}
+            mentra_routes._write_photo_filing(
+                (tmp_path / "resources" / stored.json()["media_ref"]).with_suffix(".filing.json"),
+                {**payload, "media_ref": stored.json()["media_ref"],
+                 "source_timestamp": datetime.now(UTC).isoformat(), "status": "queued"},
+            )
             duplicate = await http.post(f"{base}/snapshot/finalize", json=payload)
             assert duplicate.json() == {"ok": True, "durable": True, "queued": True, "duplicate": True}
             conflict = await http.post(f"{base}/snapshot/finalize", json={
                 **payload, "caption": events[1]["content"], "caption_event_id": events[1]["event_id"],
             })
             assert conflict.status_code == 409
-            assert mentra_routes._image_finalize_tasks[key][1] is completed
+            assert mentra_routes._image_finalize_tasks[key][0] is completed
             assert calls["image_memorize"] == []
             mentra_routes._image_finalize_tasks.pop(key)  # expose the narrow callback-cleanup boundary
             response = await http.post(f"{base}/snapshot/finalize", json=payload)
             assert response.json() == {"ok": True, "durable": True, "queued": True, "duplicate": False}
-            await asyncio.wait_for(mentra_routes._image_finalize_tasks[key][1], 1)
+            await asyncio.wait_for(mentra_routes._image_finalize_tasks[key][0], 1)
             await asyncio.sleep(0)
             assert mentra_routes._image_finalize_tasks == {}
             assert calls["background_tasks"] == set()
@@ -3535,10 +3540,12 @@ def test_snapshot_finalize_coalesces_completed_registered_future_until_cleanup(
 
 
 @pytest.mark.parametrize("retired", [None, "merged", "superseded"])
+@pytest.mark.parametrize("receipt_missing", [False, True])
 def test_snapshot_finalize_queues_existing_workflow_and_conflicts(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     retired,
+    receipt_missing,
 ) -> None:
     client, calls, _ = _session_app(monkeypatch, tmp_path)
     sitting_id = client.post(
@@ -3595,6 +3602,9 @@ def test_snapshot_finalize_queues_existing_workflow_and_conflicts(
         item.merged_into = "surviving-memory"
     elif retired == "superseded":
         item.superseded = True
+    record_path, = (tmp_path / "resources" / "mentra_media").glob("*/*.filing.json")
+    if receipt_missing:
+        record_path.unlink()  # Photos filed before receipts still avoid paid refiling.
     retry = client.post(
         f"{base}/finalize",
         json=payload,
@@ -3616,9 +3626,9 @@ def test_snapshot_finalize_queues_existing_workflow_and_conflicts(
     saved_history = conversation_sources.load_mentra_history_snapshot(
         storage_dir=tmp_path, **scope, conversation_id=conversation_sources.MENTRA_CONVERSATION_ID,
     )
-    record_path, = (tmp_path / "resources" / "mentra_media").glob("*/*.filing.json")
     receipt = json.loads(record_path.read_text())
-    assert calls["image_memorize"][0]["source_timestamp"] == receipt["source_timestamp"]
+    if not receipt_missing:
+        assert calls["image_memorize"][0]["source_timestamp"] == receipt["source_timestamp"]
     assert before_finalize <= datetime.fromisoformat(receipt["source_timestamp"]) <= datetime.now(UTC)
     assert any(row.get("event_id") == caption_event["event_id"] for row in saved_history)
     assert calls["image_memorize"][0]["user"] == {
@@ -3846,15 +3856,15 @@ def test_replacement_photo_check_observes_existing_worker_only_when_requested(mo
             assert (await http.post(f"{base}/snapshot/finalize", json=payload)).json()["queued"] is True
             await asyncio.wait_for(started.wait(), 1)
             key = (scope["user_id"], scope["soul_id"], stored.json()["media_ref"])
-            task = mentra_routes._image_finalize_tasks[key][1]
+            task = mentra_routes._image_finalize_tasks[key][0]
             second = (await http.post("/integration/mentra/session/start", json=START)).json()["session_id"]
             base = f"/integration/mentra/session/{second}"
             error_key = (*key[:2], second)
             if observe:
                 response = await http.post(f"{base}/snapshot/finalize", json=payload)
                 assert response.json() == {"ok": True, "durable": True, "queued": True, "duplicate": True}
-                assert mentra_routes._image_finalize_tasks[key][1] is task
-                assert mentra_routes._image_finalize_tasks[key][2] == second
+                assert mentra_routes._image_finalize_tasks[key][0] is task
+                assert mentra_routes._image_finalize_tasks[key][1] == second
                 if not fails:
                     mentra_routes._image_finalize_errors[error_key] = {key[2], "another-photo.png"}
             release.set()

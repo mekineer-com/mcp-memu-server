@@ -427,8 +427,9 @@ Photo finalization accepts the scoped stored original, caption and stable
 `caption_event_id` directly under an active lease, without reading live history.
 The scoped filing receipt owns idempotency, so lost-ack replay survives
 removed/replaced history and conflicting later captions cannot overwrite accepted
-ownership. New receipts use server receipt time for `source_timestamp`; replay
-retains that time and caption. Iris journals `${sessionId}:photo:${imageId}` before
+ownership. New receipts use the supplied EXIF original time or phone receipt time
+for `source_timestamp`; only an omitted `time` falls back to server receipt time.
+Replay retains that time and caption. Iris journals `${sessionId}:photo:${imageId}` before
 finalize and appends the assistant `photo_caption` timeline event separately/later,
 so unresolved speech reservations cannot block photo filing. The fifth NON_BLOCKING Live tool,
 `save_photo_caption(image_id, caption)`, requests that existing handoff, not another

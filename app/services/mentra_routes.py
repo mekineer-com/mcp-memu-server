@@ -131,7 +131,7 @@ class _Lease(NamedTuple):
 _leases: dict[str, _Lease] = {}
 _start_claims: dict[str, tuple[str, str]] = {}  # sitting_id, device_session_id
 _lease_lock = asyncio.Lock()
-_image_finalize_tasks: dict[tuple[str, str, str], tuple[str, asyncio.Task[Any], str]] = {}
+_image_finalize_tasks: dict[tuple[str, str, str], tuple[asyncio.Task[Any], str]] = {}
 _image_finalize_errors: dict[tuple[str, str, str], set[str]] = {}
 _transcript_conflicts: dict[tuple[str, str, str], int] = {}
 # run.py starts one worker; installation writes share this process-local lock.
@@ -1991,38 +1991,25 @@ def register_mentra_routes(
         if any(value is None for value in (get_service_from_scope, background_tasks, memorize_lock_key,
                                           memorize_inflight, consolidation_running, finish_memorize_claim)):
             raise HTTPException(status_code=503, detail="Mentra snapshot finalization is not configured")
-        if path.exists():
-            saved = _read_photo_filing(path)
-            if any(saved[key] != record[key] for key in ("user_id", "soul_id", "image_id", "media_ref", "caption")):
-                raise HTTPException(status_code=409, detail="Snapshot caption conflicts")
-            if "time" in record and saved.get("time") != record["time"]:
-                raise HTTPException(status_code=409, detail="Snapshot photo time conflicts")
-            record = saved
-            if record["status"] in {"complete", "discarded"}:
-                return {"ok": True, "durable": True, "queued": False, "duplicate": True}
-            if record["status"] == "failed" and not retry:
-                return {"ok": True, "durable": True, "queued": False, "failed": True}
-        body = MentraSnapshotFinalizeRequest(**{key: record[key] for key in (
-            "user_id", "soul_id", "image_id", "caption", "caption_event_id",
-        )})
+        if record["status"] in {"complete", "discarded"}:
+            return {"ok": True, "durable": True, "queued": False, "duplicate": True}
+        if record["status"] == "failed" and not retry:
+            return {"ok": True, "durable": True, "queued": False, "failed": True}
+        user_id, soul_id, caption = record["user_id"], record["soul_id"], record["caption"]
         media_ref = record["media_ref"]
         scope = {
-            "user_id": body.user_id,
-            "soul_id": body.soul_id,
+            "user_id": user_id,
+            "soul_id": soul_id,
             "conversation_id": conversation_sources.MENTRA_CONVERSATION_ID,
         }
         service = get_service_from_scope(scope)
-        resource_scope = {"user_id": body.user_id, "soul_id": body.soul_id}
-        task_key = (body.user_id, body.soul_id, media_ref)
+        resource_scope = {"user_id": user_id, "soul_id": soul_id}
+        task_key = (user_id, soul_id, media_ref)
         pending = _image_finalize_tasks.get(task_key)
         if pending is not None:
-            if pending[0] != body.caption:
-                raise HTTPException(status_code=409, detail="Snapshot caption conflicts")
             # Only an explicit check transfers the worker's outcome to a replacement sitting.
             if sitting_id:
-                _image_finalize_tasks[task_key] = (pending[0], pending[1], sitting_id)
-            if not path.exists():
-                _write_photo_filing(path, record)
+                _image_finalize_tasks[task_key] = (pending[0], sitting_id)
             return {"ok": True, "durable": True, "queued": True, "duplicate": True}
 
         existing = next(
@@ -2034,7 +2021,7 @@ def register_mentra_routes(
             None,
         )
         if existing is not None:
-            if str(existing.caption or "").strip() != body.caption:
+            if str(existing.caption or "").strip() != caption:
                 raise HTTPException(status_code=409, detail="Snapshot caption conflicts")
             linked = service.database.memory_item_repo.list_items(
                 {**resource_scope, "resource_id": existing.id},
@@ -2049,18 +2036,18 @@ def register_mentra_routes(
         record["status"] = "queued"
         _write_photo_filing(path, record)
         # Capture all predecessors so a cancelled middle photo cannot release later work early.
-        predecessors = [entry[1] for key, entry in _image_finalize_tasks.items() if key[:2] == task_key[:2]]
+        predecessors = [entry[0] for key, entry in _image_finalize_tasks.items() if key[:2] == task_key[:2]]
 
         async def memorize_image() -> Any:
             if predecessors:
                 await asyncio.shield(asyncio.gather(*predecessors, return_exceptions=True))
-            marker = memorize_lock_key(body.user_id, body.soul_id)
+            marker = memorize_lock_key(user_id, soul_id)
             while True:
                 if is_draining():
                     return  # Leave the queued receipt for recovery; no paid call has started.
-                if marker in memorize_inflight or (body.user_id, body.soul_id) in consolidation_running:
+                if marker in memorize_inflight or (user_id, soul_id) in consolidation_running:
                     await asyncio.sleep(0.05)
-                elif get_activity_pause(body.user_id, body.soul_id):
+                elif get_activity_pause(user_id, soul_id):
                     # Check durable pause only after claims clear, and avoid tight DB polling.
                     await asyncio.sleep(1)
                 else:
@@ -2075,7 +2062,7 @@ def register_mentra_routes(
                     resource_url=media_ref,
                     modality="image",
                     user=scope,
-                    caption=body.caption,
+                    caption=caption,
                     source_timestamp=record["source_timestamp"],
                     resume_image_filing=True,
                 )
@@ -2091,38 +2078,38 @@ def register_mentra_routes(
                 await finish_memorize_claim(marker, True)
 
         task = asyncio.create_task(memorize_image())
-        _image_finalize_tasks[task_key] = (body.caption, task, sitting_id)
+        _image_finalize_tasks[task_key] = (task, sitting_id)
         background_tasks.add(task)
 
         def finish(done: asyncio.Task[Any]) -> None:
-            _, _, observer = _image_finalize_tasks.pop(task_key)
+            _, observer = _image_finalize_tasks.pop(task_key)
             background_tasks.discard(done)
-            error_key = (body.user_id, body.soul_id, observer)
+            error_key = (user_id, soul_id, observer)
             try:
                 done.result()
             except asyncio.CancelledError:
                 return
             except Exception as exc:
-                logging.getLogger(__name__).exception("Photo filing failed: %s", body.image_id)
-                active = _leases.get(body.soul_id)
+                logging.getLogger(__name__).exception("Photo filing failed: %s", record["image_id"])
+                active = _leases.get(soul_id)
                 if (
                     active
                     and active.sitting_id == observer
-                    and active.user_id == body.user_id
+                    and active.user_id == user_id
                     and active.expires_at > time.monotonic()
                 ):
                     _image_finalize_errors.setdefault(error_key, set()).add(media_ref)
                 if set_background_error is not None:
                     set_background_error(
                         scope["conversation_id"],
-                        soul_id=body.soul_id,
-                        user_id=body.user_id,
+                        soul_id=soul_id,
+                        user_id=user_id,
                         code="mentra_image_finalize_failed",
                         detail=type(exc).__name__,
                     )
             else:
                 if record["status"] == "complete":
-                    _clear_image_finalize_errors(body.user_id, body.soul_id, media_ref)
+                    _clear_image_finalize_errors(user_id, soul_id, media_ref)
 
         task.add_done_callback(finish)
         return {"ok": True, "durable": True, "queued": True, "duplicate": False}
