@@ -69,6 +69,11 @@ named-profile source. ST stores only source markers; config.json keeps the
 resolved values for use with ST closed. Selecting config.json keeps those values
 and follows hand edits without warnings.
 
+Choosing a connection in ST, or following its later changes, replaces that row's
+connection settings: hand-set base temperature, output limits and endpoint
+overrides are cleared when the chosen connection omits them. Editing a step also
+removes that step's separate context-capacity override.
+
 SillyTavern Replies (SRMM) lives entirely in ST and accompanies its reply,
 Narrative Suggestion and APImw synthesis requests. It is not stored in this file.
 Other OpenAlma App Replies edits the base API connection. Global `claude_code`
