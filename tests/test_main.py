@@ -7511,7 +7511,8 @@ def test_category_review_routes_require_snapshot(payload, action, monkeypatch):
     assert exc.value.status_code == 400
 
 
-def test_memory_graph_category_approve_endpoint_uses_scoped_service(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+@pytest.mark.parametrize("category_id", ["c1", "category:c1", "category:category:c1"])
+def test_memory_graph_category_approve_endpoint_uses_scoped_service(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, category_id):
     calls: dict[str, object] = {}
 
     service = _review_test_service(tmp_path, monkeypatch, {"user_id": "u", "soul_id": "s"})
@@ -7531,10 +7532,14 @@ def test_memory_graph_category_approve_endpoint_uses_scoped_service(monkeypatch:
 
     monkeypatch.setattr(main, "_get_service_from_payload", _fake_service)
 
-    out = asyncio.run(_route_endpoint("memory_graph_category_approve")(
-        category_id="c1", user_id="u", soul_id="s",
-        payload={"displayed_summary": "shown", "displayed_title": "Review", "displayed_description": "", "summaries_revision": 0},
-    ))
+    args = dict(category_id=category_id, user_id="u", soul_id="s",
+                payload={"displayed_summary": "shown", "displayed_title": "Review", "displayed_description": "", "summaries_revision": 0})
+    if category_id == "category:category:c1":
+        with pytest.raises(main.HTTPException) as exc:
+            asyncio.run(_route_endpoint("memory_graph_category_approve")(**args))
+        assert exc.value.status_code == 404
+        return
+    out = asyncio.run(_route_endpoint("memory_graph_category_approve")(**args))
 
     assert out["id"] == "category:c1"
     assert calls["payload"] == {"user": {"user_id": "u", "soul_id": "s"}}

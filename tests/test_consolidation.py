@@ -206,7 +206,7 @@ def test_real_dossier_preparation_citation_boundaries(
     if expected:
         assert {item.id for item in bundles[0]["cleanup_items"]} == {old.id}
         assert {item.id for item in bundles[0]["candidate_items"]} == {new.id}
-        assert bundles[0]["cleanup_memberships"] == []
+        assert bundles[0]["linked_inactive_item_ids"] == []
 
 
 def test_consolidation_keeps_rendered_chat_whitespace() -> None:

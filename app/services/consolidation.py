@@ -17,12 +17,15 @@ log = logging.getLogger(__name__)
 
 from fastapi import HTTPException
 from app.config import sqlite_file_from_dsn
-from memu.app.dossier import label_sections, render_memory_records, revision_status_items
 from memu.app.dossier_revision import (
+    MEMORY_REF_PATTERN,
     estimate_prompt_tokens,
+    label_sections,
     model_input_budget as consolidation_input_budget,
     parse_anchor_revisions,
     parse_dossier_revision_batch,
+    render_memory_records,
+    revision_status_items,
 )
 from memu.prompts.consolidation import anchors as anchors_prompt
 from memu.prompts.consolidation import dossiers as dossiers_prompt
@@ -231,7 +234,7 @@ def _parse_weekly_reflection_xml(raw: str) -> dict[str, Any]:
 
 
 def _read_only_citations(text: str) -> str:
-    return re.sub(r"\[M([1-9][0-9]*)\]", r"[\1]", text)
+    return MEMORY_REF_PATTERN.sub(lambda match: f"[{match.group(0)[2:-1]}]", text)
 
 
 def _format_dossier_revision_blocks(bundles: Sequence[dict[str, Any]]) -> str:
@@ -741,10 +744,10 @@ def _build_consolidation_prompt_context(
 
 def _resolve_memory_ref(raw_value: Any, id_map: dict[str, str]) -> str | None:
     text = str(raw_value or "").strip()
-    match = re.fullmatch(r"\[M([1-9][0-9]*)\]", text)
+    match = MEMORY_REF_PATTERN.fullmatch(text)
     if match is None:
         return None
-    return id_map.get(f"M{match.group(1)}")
+    return id_map.get(match.group(0)[1:-1])
 
 
 def _remap_edges_with_memory_ids(
