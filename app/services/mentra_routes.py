@@ -1142,7 +1142,7 @@ def register_mentra_routes(
 
         missing = [
             field
-            for field in ("gemini_api_key", "voice")
+            for field in ("gemini_api_key", "voice", "model")
             if not str(config.get(field) or "").strip()
         ]
         now = time.monotonic()

@@ -4,7 +4,8 @@
 server setting. `config.example.json` contains only the settings a typical installation needs;
 all omitted settings use the defaults described here.
 
-Relative paths are resolved from the `mcp-memu-server` directory. Restart the server after
+Relative paths are resolved from the `mcp-memu-server` directory, except
+`claude_code_workspace` (see below). Restart the server after
 editing settings unless an endpoint explicitly reloads them.
 
 ## `llm`
@@ -216,7 +217,8 @@ helper reports `admission_error` and refuses new native work; install or repair 
 There is no silent API fallback.
 
 Attachment sending requires an explicit, nonblank `claude_code_workspace` in
-server configuration. Turn prompts and attachment validation use that configured
+server configuration. Use an absolute or `~` path; relative values resolve from
+the server process's working directory. Turn prompts and attachment validation use that configured
 directory; only readable files resolving inside it may be attached. The neutral
 backend workspace default above does not grant attachment access. When the key
 is omitted or blank, turns cannot send file attachments, even if the backend

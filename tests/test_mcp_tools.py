@@ -37,7 +37,8 @@ async def test_memu_sensory_search_is_scoped() -> None:
 
 
 @pytest.mark.asyncio
-async def test_memu_turn_orchestrates_retrieve_then_turn() -> None:
+@pytest.mark.parametrize("queued_response", [None, "A fictional report.", ""])
+async def test_memu_turn_orchestrates_retrieve_then_turn(queued_response) -> None:
     captured: list[tuple[str, str, dict[str, Any]]] = []
 
     async def fake_retrieve(conversation_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -56,7 +57,8 @@ async def test_memu_turn_orchestrates_retrieve_then_turn() -> None:
         return {
             "ok": True,
             "conversation_id": conversation_id,
-            "response": "done",
+            "response": "done" if queued_response is None else "",
+            **({"queued_response": queued_response} if queued_response is not None else {}),
             "response_target": "private",
             "apimw": "not_started",
             "retrieve_ms": 42,
@@ -83,7 +85,11 @@ async def test_memu_turn_orchestrates_retrieve_then_turn() -> None:
     )
 
     assert out["ok"] is True
-    assert out["response"] == "done"
+    assert out["response"] == ("done" if queued_response is None else "")
+    if queued_response is None:
+        assert "queued_response" not in out
+    else:
+        assert out["queued_response"] == queued_response
     assert out["response_target"] == "private"
     assert isinstance(out.get("trace_id"), str)
     assert len(str(out.get("trace_id") or "")) == 32

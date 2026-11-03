@@ -543,21 +543,6 @@ def _queue_background_rollup_task(
     task.add_done_callback(_on_done)
 
 
-def _build_free_turn_prompt(
-    *,
-    reason: str,
-    continuation_index: int,
-    origin_conversation_id: str,
-    previous_contract: dict[str, Any],
-) -> str:
-    return _free_turn._build_free_turn_prompt(
-        reason=reason,
-        continuation_index=continuation_index,
-        origin_conversation_id=origin_conversation_id,
-        previous_contract=previous_contract,
-    )
-
-
 def _attachment_workspace() -> str | None:
     return _free_turn._attachment_workspace(_CONFIG)
 
@@ -3362,9 +3347,7 @@ async def list_relationships(
     return await _crud_endpoints.list_relationships_endpoint(
         soul_id=soul_id,
         user_id=user_id,
-        get_service_from_payload=_get_service_from_payload,
         sqlite_current_path=_sqlite_current_path,
-        sqlite_ensure_nonempty=_sqlite_ensure_nonempty,
         json_from_db=_json_from_db,
     )
 
@@ -4888,17 +4871,18 @@ async def conversation_turn(
                     "conversation_turn: missing chat_name for respond; continuing without chat label"
                 )
 
+        queued_response = None
         if attachment and not dry_run and publish_reply is None:
             if response_target in {"respond", "private"} and cid.startswith("whatsapp:"):
-                out_id = _insert_whatsapp_outbound(
+                out_id = _free_turn._queue_free_turn_reply(
+                    turn_contract,
                     user_id=uid,
                     soul_id=soul_id,
-                    origin_conversation_id=cid,
-                    target=response_target,
-                    response_text=response_text,
-                    media_path=attachment,
+                    conversation_id=cid,
                     metadata={"source": "turn_attachment"},
+                    insert_whatsapp_outbound=_insert_whatsapp_outbound,
                 )
+                queued_response = response_text
                 response_text = ""
                 logger.info(
                     "conversation_turn: queued attachment outbound %s target=%s",
@@ -4949,6 +4933,8 @@ async def conversation_turn(
             "turn_system_chars": len(turn_system_prompt),
             "continuation_queued": continuation_queued,
         }
+        if queued_response is not None:
+            response_payload["queued_response"] = queued_response
         if generation_metadata:
             response_payload["generation_metadata"] = generation_metadata
         if trace_id:

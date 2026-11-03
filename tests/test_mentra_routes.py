@@ -375,7 +375,8 @@ def test_mentra_status_reports_configuration_and_lease_state(
 
     assert client.get(path).status_code == 200
     config["mentra"]["model"] = ""
-    assert client.get(path).json()["state"] == "ready"
+    assert client.get(path).json()["state"] == "degraded"
+    assert client.get(path).json()["detail"] == "Mentra configuration incomplete"
     key = config["mentra"].pop("gemini_api_key")
     assert client.get(path).json()["state"] == "degraded"
     config["mentra"]["gemini_api_key"] = key
@@ -1075,7 +1076,7 @@ def test_start_model_choice_and_renewal_remain_lease_pinned(monkeypatch, tmp_pat
     scope = {key: START[key] for key in ("user_id", "soul_id", "device_session_id")}
     status = client.get("/integration/mentra/status", params=scope).json()
     assert status["configured_model"] == configured
-    assert status["state"] == "ready"
+    assert status["state"] == ("ready" if configured else "degraded")
 
     response = client.post("/integration/mentra/session/start", json={
         **START, **({"model": choice} if choice is not None else {}),

@@ -198,6 +198,8 @@ async def memu_turn_endpoint(
         "turn_ms": turn_out.get("turn_ms"),
         "trace_id": trace_id,
     }
+    if "queued_response" in turn_out:
+        compact["queued_response"] = turn_out["queued_response"]
     if req.debug:
         compact["debug_payload"] = turn_out
     return compact

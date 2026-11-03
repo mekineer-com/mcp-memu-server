@@ -22,7 +22,6 @@ def _build_free_turn_prompt(
     reason: str,
     continuation_index: int,
     origin_conversation_id: str,
-    previous_contract: dict[str, Any],
 ) -> str:
     origin_label = _conversation_heading_from_conversation_id(origin_conversation_id)
     return "\n".join(
@@ -152,7 +151,6 @@ async def _run_free_turn_chain(
     initial_context: str = "",
 ) -> None:
     reason = initial_reason
-    previous_contract = initial_contract
     try:
         free_turn_system_prompt = make_turn_system_prompt(
             soul_id,
@@ -173,7 +171,6 @@ async def _run_free_turn_chain(
                 reason=reason,
                 continuation_index=continuation_index,
                 origin_conversation_id=conversation_id,
-                previous_contract=previous_contract,
             )
             if session_id is None:
                 prompt = "\n\n".join((initial_context, json.dumps(initial_contract, ensure_ascii=False), prompt))
@@ -230,7 +227,6 @@ async def _run_free_turn_chain(
                 )
                 return
             reason = next_reason
-            previous_contract = contract
     except Exception:
         logger.exception("free_turn: continuation chain failed for %s", marker)
     finally:

@@ -226,9 +226,7 @@ async def list_relationships_endpoint(
     *,
     soul_id: str,
     user_id: str,
-    get_service_from_payload: Callable[[dict[str, Any]], Any],
     sqlite_current_path: Callable[[str | None, str | None], Path | None],
-    sqlite_ensure_nonempty: Callable[[Path], None],
     json_from_db: Callable[[Any], Any],
 ) -> dict[str, Any]:
     sid = str(soul_id or "").strip()

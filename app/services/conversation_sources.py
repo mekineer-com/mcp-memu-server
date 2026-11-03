@@ -103,7 +103,7 @@ def _import_source_message(row: sqlite3.Row, chat: sqlite3.Row, conversation_id:
             "chat_name": chat["title"] or chat["label"], "source_label": "import",
             "conversation_id": conversation_id, "source_conversation_id": conversation_id,
             "source_conversation_index": row["position"], "historical": bool(row["historical"]),
-            "source_owner_id": chat["user_id"] if row["owner_speaker"] else None}
+            "source_owner_id": chat["user_id"] if row["role"] == "user" else None}
 
 
 def load_import_tail(
@@ -128,8 +128,7 @@ def load_import_tail(
         params = (chat_id, int(historical), since_cursor)
         if historical:
             params += (record["history_end_index"],)
-        columns = ("position, supplied_id, timestamp, source_day, ts_ms, speaker, role, content, historical, "
-                   "(role = 'user') AS owner_speaker")
+        columns = "position, supplied_id, timestamp, source_day, ts_ms, speaker, role, content, historical"
         selected = con.execute(
             f"SELECT {columns} FROM imported_messages WHERE chat_id = ? AND historical = ? AND position > ?"
             + bound + " ORDER BY position", params,

@@ -7756,15 +7756,10 @@ async def test_relationship_delete_removes_only_relationship_properties(active: 
 async def test_list_relationships_does_not_create_missing_scoped_db(tmp_path: Path):
     db_path = tmp_path / "s.db"
 
-    def fail_service(_payload: dict[str, Any]):
-        raise AssertionError("list relationships must not initialize a scoped service")
-
     out = await crud_endpoints.list_relationships_endpoint(
         soul_id="s",
-        user_id="Marcos",
-        get_service_from_payload=fail_service,
+        user_id="Fictional Owner",
         sqlite_current_path=lambda _uid, _sid: db_path,
-        sqlite_ensure_nonempty=lambda _path: (_ for _ in ()).throw(AssertionError("read path created schema")),
         json_from_db=main._json_from_db,
     )
 
@@ -7783,10 +7778,8 @@ async def test_list_relationships_tolerates_scoped_db_without_entities(tmp_path:
 
     out = await crud_endpoints.list_relationships_endpoint(
         soul_id="s",
-        user_id="Marcos",
-        get_service_from_payload=lambda _payload: (_ for _ in ()).throw(AssertionError("service should not be used")),
+        user_id="Fictional Owner",
         sqlite_current_path=lambda _uid, _sid: db_path,
-        sqlite_ensure_nonempty=lambda _path: (_ for _ in ()).throw(AssertionError("read path created schema")),
         json_from_db=main._json_from_db,
     )
 
@@ -10465,11 +10458,10 @@ def test_annulment_memory_and_state_commit_together(monkeypatch, tmp_path, reque
     ("sillytavern:fictional\u2028Injected", "[dm][fictional Injected]"),
 ])
 def test_free_turn_prompt_uses_observe_for_listen_only_policy(origin, label) -> None:
-    prompt = main._build_free_turn_prompt(
+    prompt = main._free_turn._build_free_turn_prompt(
         reason="research",
         continuation_index=1,
         origin_conversation_id=origin,
-        previous_contract={"response_target": "observe", "response": "", "rehearsal": "thinking"},
     )
 
     assert f"after the live turn from {label}." in prompt.splitlines()[0]
@@ -11536,30 +11528,30 @@ async def test_whatsapp_outbound_insert_claim_row_with_media_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    db_path = tmp_path / "SiriTest.db"
+    db_path = tmp_path / "TestSoul.db"
     monkeypatch.setattr(main, "_sqlite_current_path", lambda _u, _s: db_path)
     with sqlite3.connect(db_path) as con:
         con.execute("PRAGMA user_version=1")
 
     out_id = main._insert_whatsapp_outbound(
         user_id="u1",
-        soul_id="Siri",
-        origin_conversation_id="whatsapp:group:18322935409-1579788049@g.us:222685531500721@lid",
+        soul_id="TestSoul",
+        origin_conversation_id="whatsapp:group:fictional-group@g.us:fictional-sender@lid",
         target="private",
         response_text="",
-        media_path="/home/marcos/Desktop/siri/report.pdf",
+        media_path=str(tmp_path / "report.pdf"),
         metadata={"source": "test"},
     )
     assert out_id.startswith("waout_")
 
     claimed = await main.whatsapp_outbounds_claim(
-        {"user_id": "u1", "soul_id": "Siri", "claimed_by": "hermes-test", "limit": 10}
+        {"user_id": "u1", "soul_id": "TestSoul", "claimed_by": "hermes-test", "limit": 10}
     )
     rows = claimed["outbounds"]
     assert len(rows) == 1
     assert rows[0]["id"] == out_id
-    assert rows[0]["origin_conversation_id"] == "whatsapp:group:18322935409-1579788049@g.us"
-    assert rows[0]["media_path"] == "/home/marcos/Desktop/siri/report.pdf"
+    assert rows[0]["origin_conversation_id"] == "whatsapp:group:fictional-group@g.us"
+    assert rows[0]["media_path"] == str(tmp_path / "report.pdf")
     assert rows[0]["response_text"] == ""
 
 
@@ -11661,12 +11653,15 @@ def _make_turn_monkeypatches(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("target", ["respond", "private"])
 async def test_conversation_turn_attachment_enqueues_captioned_outbound_without_inline_response(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     scheduled: bool,
+    target: str,
 ) -> None:
     """Ordinary and scheduled WhatsApp turns each queue media exactly once."""
+    caption = "Here is your report."
     db_path = tmp_path / "TestSoul.db"
     con = main._sqlite_connect(db_path)
     try:
@@ -11686,7 +11681,7 @@ async def test_conversation_turn_attachment_enqueues_captioned_outbound_without_
         monkeypatch,
         db_path,
         '{"working_thought":null,"annulments":[],"rehearsal":"done",'
-        f'"response_target":"respond","response":"Here is your report.",'
+        f'"response_target":"{target}","response":"{caption}",'
         f'"attachment":"{media}"}}',
     )
 
@@ -11718,7 +11713,11 @@ async def test_conversation_turn_attachment_enqueues_captioned_outbound_without_
         out = await main.conversation_turn("whatsapp:dm:test-owner", payload)
 
     assert out["ok"] is True
-    assert out["response"] == ("Here is your report." if scheduled else "")
+    assert out["response"] == (caption if scheduled else "")
+    if scheduled:
+        assert "queued_response" not in out
+    else:
+        assert out["queued_response"] == caption
     assert "attachment" not in out
 
     con = main._sqlite_connect(db_path)
@@ -11729,9 +11728,9 @@ async def test_conversation_turn_attachment_enqueues_captioned_outbound_without_
         con.close()
 
     assert len(rows) == 1
-    assert rows[0]["response_text"] == "Here is your report."
+    assert rows[0]["response_text"] == caption
     assert rows[0]["media_path"] == media
-    assert rows[0]["target"] == "respond"
+    assert rows[0]["target"] == target
     import json as _json
     meta = _json.loads(rows[0]["metadata_json"] or "{}")
     assert meta.get("source") == ("free_turn_follow_up" if scheduled else "turn_attachment")
