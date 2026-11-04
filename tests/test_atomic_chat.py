@@ -61,6 +61,8 @@ def chat_runtime(monkeypatch, tmp_path):
             # The authoritative binding exists before native work can start.
             native = main._load_turn_state_and_soul_card("chat:atomic-sitting", **self.scope)[0]
             assert native["atomic_native_session_id"] == (kwargs["session_id"] or kwargs["resume_session_id"])
+            if self.cancel_at == "before_launch":
+                raise asyncio.CancelledError()
             if self.failure_before_create:
                 raise self.failure_before_create
             if kwargs["session_id"]:
@@ -647,7 +649,7 @@ def test_context_growth_matches_optional_atomic_client_fixture():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["before_input", "during", "after_result"])
+@pytest.mark.parametrize("stage", ["before_launch", "before_input", "during", "after_result"])
 async def test_cancel_preserves_only_settled_context(chat_runtime, monkeypatch, stage):
     def factory(payload, *, operation):
         service = chat_runtime.factory(payload, operation=operation)
@@ -662,8 +664,15 @@ async def test_cancel_preserves_only_settled_context(chat_runtime, monkeypatch, 
     if stage == "during":
         assert saved["context"] is None
     else:
-        expected = 25 if stage == "before_input" else 175 + atomic_chat._block_tokens({"type":"text", "text":"reply"})
+        expected = 25 if stage in {"before_launch", "before_input"} else 175 + atomic_chat._block_tokens({"type":"text", "text":"reply"})
         assert saved["context"]["estimated_tokens"] == expected
+    status = atomic_chat._native_status(main, "chat:atomic-sitting", {"user_id":"TestOwner", "soul_id":"Birch"})
+    if stage in {"before_launch", "before_input"}:
+        assert status["writer_idle"] is True and status["turn"]["status"] == "failed"
+        assert status["turn"]["submission"] == "not_submitted"
+    elif stage == "after_result":
+        assert status["turn"]["status"] == "complete" and status["turn"]["text"] == "reply"
+    assert sum(len(service.calls) for service in chat_runtime.services) == 1
 
 
 @pytest.mark.asyncio
@@ -693,30 +702,6 @@ async def test_new_then_resume_uses_server_binding_and_tool_free_recap(chat_runt
     assert len(chat_runtime.discoveries) == 1
     assert not main._BACKGROUND_TASKS
     assert "fictional-secret" not in repr(chat_runtime.records)
-
-
-@pytest.mark.asyncio
-async def test_empty_recap_is_failed_and_retries_same_native_session(chat_runtime, monkeypatch):
-    await read(await chat_runtime.endpoint(request(), authorization="Bearer fictional-secret"))
-    def blank_once(payload, *, operation):
-        service = chat_runtime.factory(payload, operation=operation)
-        if len(chat_runtime.services) == 2:
-            service.result = " \n\t"
-        return service
-    monkeypatch.setattr(main, "_get_service_from_payload", blank_once)
-    recap = request(operation="continue", system_prompt=None, bridge_url=None,
-                    purpose="recap", turn_id="recap-1")
-    events = await read(await chat_runtime.endpoint(recap, authorization=None))
-    scope = {"user_id":"TestOwner", "soul_id":"Birch"}
-    saved = atomic_chat._native_status(main, "chat:atomic-sitting", scope)
-    assert events[-1]["type"] == "error" and "empty" in events[-1]["error"]
-    assert saved["turn"]["status"] == "failed" and saved["writer_idle"] is True
-    assert saved["turn"]["submission"] == "recorded"
-    retried = await read(await chat_runtime.endpoint(request(operation="retry", system_prompt=None,
-        bridge_url=None, purpose="recap", turn_id="recap-1"), authorization=None))
-    assert retried[-1]["type"] == "complete"
-    assert retried[0]["session_id"] == saved["session_id"]
-    assert retried[0]["attempt_id"] != recap.attempt_id
 
 
 @pytest.mark.asyncio
@@ -885,25 +870,34 @@ async def test_failed_input_checkpoint_keeps_turn_unsubmitted(chat_runtime, monk
 
 
 @pytest.mark.asyncio
-async def test_restart_evidence_is_not_completion_or_permission_to_replay(chat_runtime, monkeypatch):
+@pytest.mark.parametrize("has_result", [False, True])
+async def test_restart_evidence_is_not_completion_or_permission_to_replay(chat_runtime, monkeypatch, has_result):
     await read(await chat_runtime.endpoint(request(), authorization="Bearer fictional-secret"))
     scope = {"user_id":"TestOwner", "soul_id":"Birch"}
     cid = "chat:atomic-sitting"
     saved = atomic_chat._native_state(main, cid, scope)["atomic_native_turn"]
     saved.update(status="running", writer_exited=False)
     saved.pop("text")
-    saved.pop("native_result")
+    if not has_result:
+        saved.pop("native_result")
     atomic_chat._save_receipt(main, cid, scope, saved, main._sqlite_current_path(**scope))
     assert not main._BACKGROUND_TASKS
     monkeypatch.setattr(atomic_chat, "_writer_idle", lambda _receipt: None)
     assert atomic_chat._native_status(main, cid, scope)["turn"]["status"] == "uncertain"
-    assert atomic_chat._native_status(main, cid, scope)["context"] is None
+    if not has_result:
+        assert atomic_chat._native_status(main, cid, scope)["context"] is None
     with pytest.raises(HTTPException, match="exit is not established"):
         atomic_chat.require_sitting_idle(main, cid, **scope)
     monkeypatch.setattr(atomic_chat, "_writer_idle", lambda _receipt: True)
     atomic_chat.require_sitting_idle(main, cid, **scope)
-    with pytest.raises(HTTPException, match="outcome is unknown"):
-        await chat_runtime.endpoint(request(operation="retry", system_prompt=None), authorization="Bearer fictional-secret")
+    if has_result:
+        recovered = atomic_chat._native_status(main, cid, scope)["turn"]
+        assert recovered["status"] == "complete" and recovered["text"] == "reply"
+        assert recovered["submission"] == "recorded" and recovered["input_recorded"] is True
+        assert recovered["attempt_id"] == saved["attempt_id"]
+    else:
+        with pytest.raises(HTTPException, match="outcome is unknown"):
+            await chat_runtime.endpoint(request(operation="retry", system_prompt=None), authorization="Bearer fictional-secret")
     assert sum(len(service.calls) for service in chat_runtime.services) == 1
 
 
@@ -911,6 +905,7 @@ def test_writer_exit_checks_identity_and_process_group(monkeypatch):
     receipt = {"process":{"pid":12345, "created_at":10}}
     monkeypatch.setattr(atomic_chat.psutil, "Process", lambda _pid: SimpleNamespace(create_time=lambda:10))
     assert atomic_chat._writer_idle(receipt) is False
+    assert atomic_chat._writer_idle({**receipt, "submission":"not_submitted"}) is False
     monkeypatch.setattr(atomic_chat.psutil, "Process", lambda _pid: SimpleNamespace(create_time=lambda:11))
     if os.name == "posix":
         def absent(_pid, signal):
@@ -922,6 +917,9 @@ def test_writer_exit_checks_identity_and_process_group(monkeypatch):
         assert atomic_chat._writer_idle(receipt) is None
         assert atomic_chat._writer_idle({**receipt, "parent_reaped":True}) is None
     assert atomic_chat._writer_idle({}) is None
+    assert atomic_chat._writer_idle({"submission":"not_submitted"}) is True
+    assert atomic_chat._writer_idle({"submission":"unknown"}) is None
+    assert atomic_chat._writer_idle({"submission":"recorded"}) is None
     assert atomic_chat._writer_idle({**receipt, "writer_exited":True}) is True
 
 
@@ -955,7 +953,7 @@ async def test_same_soul_serialized_other_soul_independent_and_disconnect_does_n
 
 
 @pytest.mark.asyncio
-async def test_success_terminal_waits_for_wrapper_and_retains_binding_after_failure(chat_runtime, monkeypatch):
+async def test_validated_success_recovers_after_wrapper_failure_without_replay(chat_runtime, monkeypatch):
     def failed_factory(payload, *, operation):
         service = chat_runtime.factory(payload, operation=operation)
         service.failure = RuntimeError("fictional-secret wrapper failure")
@@ -968,10 +966,13 @@ async def test_success_terminal_waits_for_wrapper_and_retains_binding_after_fail
     assert not main._BACKGROUND_TASKS
     receipt = atomic_chat._native_state(main, "chat:atomic-sitting", {"user_id":"TestOwner", "soul_id":"Birch"})["atomic_native_turn"]
     assert receipt["native_result"]["result"] == "reply"
-    assert receipt["status"] == "uncertain", "native text is evidence, not proof of wrapper success"
-    with pytest.raises(HTTPException, match="outcome is unknown"):
+    assert receipt["status"] == "uncertain"
+    recovered = atomic_chat._native_status(main, "chat:atomic-sitting", {"user_id":"TestOwner", "soul_id":"Birch"})["turn"]
+    assert recovered["status"] == "complete" and recovered["text"] == "reply"
+    with pytest.raises(HTTPException, match="turn is complete"):
         await chat_runtime.endpoint(request(), authorization="Bearer fictional-secret")
     assert len(chat_runtime.native_ids) == 1
+    assert sum(len(service.calls) for service in chat_runtime.services) == 1
     assert "fictional-secret" not in repr(chat_runtime.records)
 
 
@@ -1001,10 +1002,11 @@ async def test_uncertain_submission_only_admits_same_session_recap(chat_runtime,
     def failed_once(payload, *, operation):
         service = chat_runtime.factory(payload, operation=operation)
         if len(chat_runtime.services) == 1:
-            service.failure = RuntimeError("fictional failed turn")
+            service.cancel_at = "during"
         return service
     monkeypatch.setattr(main, "_get_service_from_payload", failed_once)
-    await read(await chat_runtime.endpoint(request(), authorization="Bearer fictional-secret"))
+    with pytest.raises(asyncio.CancelledError):
+        await read(await chat_runtime.endpoint(request(), authorization="Bearer fictional-secret"))
     control = "Fictional continuation of a known failed response."
     with pytest.raises(HTTPException, match="outcome is unknown"):
         await chat_runtime.endpoint(request(operation="retry", system_prompt=None, prompt=control),

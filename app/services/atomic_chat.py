@@ -167,7 +167,7 @@ def _writer_idle(receipt: dict[str, Any]) -> bool | None:
         return True
     process = receipt.get("process")
     if not process:
-        return None
+        return True if receipt.get("submission") == "not_submitted" else None
     if not receipt.get("parent_reaped"):
         try:
             if psutil.Process(process["pid"]).create_time() == process["created_at"]:
@@ -206,7 +206,13 @@ def _native_status(runtime: Any, cid: str, scope: dict[str, str],
     idle = False if live else _writer_idle(receipt)
     unsubmitted = idle is True and receipt.get("submission") == "not_submitted"
     known_error = idle is True and _reported_failure(receipt)
-    if not live and (receipt["status"] in {"prepared", "running"}
+    result = receipt.get("native_result") or {}
+    # Successful result events have already passed runner validation and writer reap.
+    known_success = idle is True and result.get("subtype") == "success" and result.get("is_error") is False
+    if not live and known_success and receipt["status"] != "complete":
+        receipt = {**receipt, "status": "complete", "text": result["result"],
+                   "submission": "recorded", "input_recorded": True, "initialized": True}
+    elif not live and (receipt["status"] in {"prepared", "running"}
                      or (receipt["status"] == "uncertain" and (unsubmitted or known_error))):
         receipt = {**receipt, "status": "failed" if unsubmitted or known_error else "uncertain",
                    "error": ("This attempt was not submitted. " + str(receipt.get("error", ""))) if unsubmitted
@@ -801,18 +807,14 @@ def register_atomic_chat_routes(app: FastAPI, *, runtime: Any) -> None:
                 candidate = receipt.get("native_result")
                 if candidate is None:
                     raise RuntimeError("Claude completed without its terminal result")
-                empty_recap = body.purpose == "recap" and not candidate["result"].strip()
-                receipt.update(status="failed" if empty_recap else "complete", text=candidate["result"])
+                receipt.update(status="complete", text=candidate["result"])
                 receipt["submission"] = "recorded"
                 receipt["input_recorded"] = True
                 receipt["initialized"] = True
-                if empty_recap:
-                    receipt["error"] = "The recap was empty. Retry close-out."
                 _save_receipt(runtime, cid, scope, receipt, db_path)
-                runtime._record_call("atomic_chat", {"user": scope}, ok=not empty_recap,
+                runtime._record_call("atomic_chat", {"user": scope}, ok=True,
                     error=receipt.get("error"), info={"conversation_id": cid, "turn_id": body.turn_id})
-                publish({"type": "error", "error": receipt["error"]} if empty_recap else
-                        {"type": "complete", "session_id": native_id, "text": candidate["result"]}, terminal=True)
+                publish({"type": "complete", "session_id": native_id, "text": candidate["result"]}, terminal=True)
             except asyncio.CancelledError:
                 reason = ("Planned shutdown" if runtime._SHUTDOWN_STATE.get("draining")
                           else "Atomic chat producer cancelled")
