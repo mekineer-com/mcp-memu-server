@@ -216,6 +216,12 @@ Atomic's Claude session helper, which OpenAlma setup installs. A missing or brok
 helper reports `admission_error` and refuses new native work; install or repair it.
 There is no silent API fallback.
 
+Keep `CLAUDE_CONFIG_DIR` and `CLAUDE_CODE_PROJECT_DIR_NAME` unchanged while
+Atomic sittings are open or awaiting cleanup: their saved session paths are
+resolved from the current server environment. Other Claude Code runs sharing
+that configuration folder can apply their own transcript-retention settings;
+ending Atomic sittings promptly avoids leaving their resumable context there.
+
 Attachment sending requires an explicit, nonblank `claude_code_workspace` in
 server configuration. Use an absolute or `~` path; relative values resolve from
 the server process's working directory. Turn prompts and attachment validation use that configured
