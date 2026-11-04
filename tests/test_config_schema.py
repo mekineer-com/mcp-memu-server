@@ -94,15 +94,8 @@ def test_iris_model_migration_preserves_other_settings_and_runs_once(monkeypatch
     assert app_config.load_config() == expected
 
 
-def test_mental_health_defaults_off_without_resetting_saved_choice() -> None:
-    cfg = default_config()
-    assert cfg["retrieve"]["mental_health_query"] is False
-    cfg["retrieve"]["mental_health_query"] = True
-    app_config.save_config(cfg)
-    assert app_config.load_config()["retrieve"]["mental_health_query"] is True
-    cfg["retrieve"]["top_k"] = 7
-    updated = app_config.merge_model_config(cfg, {"retrieve": {"mental_health_query": False}})
-    assert updated["retrieve"] == {**cfg["retrieve"], "mental_health_query": False}
+def test_mental_health_is_not_a_global_default() -> None:
+    assert "mental_health_query" not in default_config()["retrieve"]
 
 
 def test_iris_migration_save_failure_keeps_original(monkeypatch) -> None:
@@ -313,7 +306,7 @@ def test_model_config_merge_preserves_secrets_and_other_settings_and_deletes_onl
         assert app_config.merge_model_config(current, {"storage": replacement})["storage"] == replacement
         updated = app_config.merge_model_config(current, {"storage": {"metadata_store": replacement}})["storage"]
         assert updated == {**current["storage"], "metadata_store": replacement}
-    for body in ({"retrieve": {"mental_health_query": False}}, {"mentra": {"gemini_api_key": "new-voice"}},
+    for body in ({"retrieve": {"apimw_enabled": False}}, {"mentra": {"gemini_api_key": "new-voice"}},
                  {"storage": {"metadata_store": {"ddl_mode": "validate"}}}):
         updated = app_config.merge_model_config(current, body)
         for field in ("llm", "mentra", "retrieve", "storage"):

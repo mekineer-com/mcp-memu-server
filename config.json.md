@@ -158,11 +158,26 @@ completed calibration on new Gemini-era `memorize()` output; no such output exis
 | `apimw_cadence` | `5` | Eligible turn cadence for APImw. |
 | `apimw_memory_count` | `20` | Number of retrieved memories offered to APImw. |
 | `apimw_random_count` | `5` | Additional random memories offered to APImw. |
-| `mental_health_query` | `false` | Mental Health Addon default for requests that do not send their own choice, such as WhatsApp; SillyTavern sends its per-Soul setting with each request. Include the configured mental-health retrieval angle when enabled. |
 
 The engine currently ranks memory items with fixed weights `0.5` similarity, `0.3` recency,
 and `0.2` importance. `recency_decay_days` and lower-level retrieval settings are memU request
 settings, not top-level `config.json` settings today.
+
+Mental Health Addon is a per-Soul preference, not a global configuration setting.
+GET `/souls/{soul_id}/settings` returns `{"settings": {...}}`; an absent
+`mental_health_addon` means off and remains absent. PATCH the same path with a
+partial object such as `{"mental_health_addon": true}`. Only strict Boolean
+values for this key are accepted; null and unknown keys are rejected. An empty
+patch is a no-op. `?initialize_only=true` atomically fills only missing keys for
+legacy-client import; an existing saved value always wins. Both methods require
+an existing Soul database and never create one.
+
+Preferences occupy one JSON object in the separate `soul_settings` table of
+each Soul database, outside runtime Undo, and survive memory Rebuild. Shared
+retrieval uses the saved preference; explicit request `false` still opts out
+(including Iris/Atomic), while request `true` cannot enable a disabled or absent
+preference. The obsolete global `retrieve.mental_health_query` is ignored;
+existing configuration files are not rewritten by this change.
 
 ## `hermes`
 

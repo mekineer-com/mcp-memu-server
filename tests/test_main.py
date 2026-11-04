@@ -15,7 +15,7 @@ from fastapi import HTTPException
 
 from app import main
 from tests import AnchorService, SavedBatchService
-from app.services import consolidation, conversation_sources, crud_endpoints, retrieve_orchestration, segment, service_factory, soul_summaries
+from app.services import consolidation, conversation_sources, crud_endpoints, retrieve_orchestration, segment, service_factory, soul_summaries, souls
 from memu.app.dossier import DossierRevisionStaleError
 from memu.app.graph import DossierMembershipConflictError, EntityActionConflictError, EntityMergeConflictError
 from memu.app.memorize_segments import grouped_chat_happened_at
@@ -1817,6 +1817,9 @@ async def test_conversation_retrieve_read_only_skips_sillytavern_snapshot(
 
 @pytest.mark.asyncio
 async def test_run_retrieve_read_only_skips_state_write_and_procedural_ingest(tmp_path: Path) -> None:
+    database = tmp_path / "TestSoul.db"
+    souls.publish_soul_db(database, "TestOwner", settings={"mental_health_addon": True})
+
     class FakeService(AnchorService):
         async def retrieve(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
             return {"needs_retrieval": True, "mental_health_query": "grounding"}
@@ -1843,8 +1846,8 @@ async def test_run_retrieve_read_only_skips_state_write_and_procedural_ingest(tm
         extract_conversation_id=lambda _p: None,
         get_service_from_payload=lambda _p: FakeService(),
         parse_as_of_datetime=lambda _v: None,
-        sqlite_current_path=lambda *_a, **_k: None,
-        sqlite_connect=lambda *_a, **_k: None,
+        sqlite_current_path=lambda *_a, **_k: database,
+        sqlite_connect=sqlite3.connect,
         sqlite_ensure_conversation_state_schema=lambda *_a, **_k: None,
         conversation_state_from_row=lambda *_a, **_k: None,
         conversation_state_row=lambda *_a, **_k: None,
@@ -1856,7 +1859,6 @@ async def test_run_retrieve_read_only_skips_state_write_and_procedural_ingest(tm
         procedural_should_ingest=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("ingest check must be suppressed")),
         config={
             "llm": {"embedding": {}},
-            "retrieve": {"mental_health_query": True},
         },
         logger=SimpleNamespace(exception=lambda *_a, **_k: None),
     )
@@ -3113,18 +3115,40 @@ def test_prompt_log_on_error_emits_error_block(caplog: pytest.LogCaptureFixture)
     assert "type=TimeoutError message=timed out" in text
 
 
-@pytest.mark.parametrize(
-    ("addon_enabled", "expected"),
-    [
-        (True, True),
-        (False, False),
-    ],
-)
-def test_run_retrieve_forwards_mental_health_toggle(
+@pytest.mark.parametrize("selection", [
+    {}, {"user": {"user_id": "TestOwner"}}, {"scope": {"user_id": "TestOwner"}},
+    {"where": {"user_id": "TestOwner"}}, {"user": {"soul_id": "TestSoul"}},
+])
+@pytest.mark.parametrize("request_enable", [False, True])
+def test_retrieve_without_soul_scope_rejects_before_settings_or_service_access(monkeypatch, selection, request_enable):
+    from fastapi.testclient import TestClient
+
+    def unexpected_access(*_args, **_kwargs):
+        pytest.fail("Unscoped retrieval must not access a database, settings or a service")
+
+    monkeypatch.setattr(main, "_sqlite_current_path", unexpected_access)
+    monkeypatch.setattr(main, "_get_service_from_payload", unexpected_access)
+    monkeypatch.setattr(retrieve_orchestration, "read_soul_settings", unexpected_access)
+    monkeypatch.setitem(main._CONFIG, "retrieve", {"mental_health_query": True})
+    payload = {"query": "hello", **selection}
+    if request_enable:
+        payload["mental_health_addon"] = True
+    response = TestClient(main.app).post("/retrieve", json=payload)
+    assert response.status_code == 400
+    assert response.json() == {"detail": "user_id and soul_id are required"}
+
+
+@pytest.mark.parametrize("stored", [None, False, True])
+@pytest.mark.parametrize("requested", [None, False, True])
+@pytest.mark.parametrize("global_default", [False, True])
+def test_run_retrieve_uses_soul_mental_health_preference_with_execution_opt_out(
     monkeypatch: pytest.MonkeyPatch,
-    addon_enabled: bool,
-    expected: bool,
+    stored,
+    requested,
+    global_default,
 ):
+    from fastapi.testclient import TestClient
+
     captured: dict[str, Any] = {}
 
     class _FakeSvc(AnchorService):
@@ -3133,50 +3157,19 @@ def test_run_retrieve_forwards_mental_health_toggle(
             return {"items": []}
 
     monkeypatch.setattr(main, "_get_service_from_payload", lambda *_a, **_k: _FakeSvc())
-    out = asyncio.run(
-        main._run_retrieve(
-            {
-                "query": "hello",
-                "user": {"user_id": "u", "soul_id": "s"},
-                "mental_health_addon": addon_enabled,
-            }
-        )
-    )
+    monkeypatch.setitem(main._CONFIG, "retrieve", {"mental_health_query": global_default})
+    db_path = main._sqlite_current_path("TestOwner", "TestSoul")
+    settings_client = TestClient(main.app)
+    if stored is not None:
+        assert settings_client.patch("/souls/TestSoul/settings", json={"mental_health_addon": stored}).status_code == 200
+    before = souls.read_soul_settings(db_path)
+    payload = {"query": "hello", "user": {"user_id": "TestOwner", "soul_id": "TestSoul"}}
+    if requested is not None:
+        payload["mental_health_addon"] = requested
+    out = asyncio.run(main._run_retrieve(payload))
     assert out["method"] == "rag"
-    assert captured["mental_health_enabled"] is expected
-
-
-@pytest.mark.parametrize(
-    ("config_enabled", "expected"),
-    [
-        (True, True),
-        (False, False),
-    ],
-)
-def test_run_retrieve_uses_config_mental_health_default(
-    monkeypatch: pytest.MonkeyPatch,
-    config_enabled: bool,
-    expected: bool,
-):
-    captured: dict[str, Any] = {}
-
-    class _FakeSvc(AnchorService):
-        async def retrieve(self, *_args, **kwargs):
-            captured.update(kwargs)
-            return {"items": []}
-
-    monkeypatch.setattr(main, "_get_service_from_payload", lambda *_a, **_k: _FakeSvc())
-    monkeypatch.setitem(main._CONFIG, "retrieve", {"mental_health_query": config_enabled})
-    out = asyncio.run(
-        main._run_retrieve(
-            {
-                "query": "hello",
-                "user": {"user_id": "u", "soul_id": "s"},
-            }
-        )
-    )
-    assert out["method"] == "rag"
-    assert captured["mental_health_enabled"] is expected
+    assert captured["mental_health_enabled"] is (stored is True and requested is not False)
+    assert souls.read_soul_settings(db_path) == before
 
 
 def test_run_retrieve_forwards_force_retrieve(

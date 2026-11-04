@@ -20,7 +20,7 @@ from app.config import validate_soul_id
 from app.services.conversation_id import canonical_conversation_id
 from app.services.payload import _label_owner_messages, message_ts_ms
 from app.services.state import conversation_state_from_row, conversation_state_row, effective_digest_cursor_from_row
-from app.services.souls import read_soul_name, publish_soul_db
+from app.services.souls import SOUL_DB_LOCK, read_soul_name, read_soul_settings, publish_soul_db
 
 
 def write_segment_phase(
@@ -1165,6 +1165,25 @@ def unmemorized_sleep_gap_detected(
     return bool(eligible_splits)
 
 
+def _rebuild_soul_db(db_path: Path, logger: Any) -> None:
+    user_name = read_soul_name(db_path)
+    settings = read_soul_settings(db_path)
+    ts = datetime.now(UTC).strftime("%y%m%d-%H%M%S")
+    archive_path = db_path.with_suffix(f".bak-{ts}-{uuid4().hex}")
+    archive_files = [(db_path, archive_path)]
+    for wal_suffix in ("-wal", "-shm"):
+        wal_file = db_path.with_name(db_path.name + wal_suffix)
+        if wal_file.exists():
+            archive_files.append((wal_file, archive_path.with_name(archive_path.name + wal_suffix)))
+    # Publish every file without replacing backups before removing any source.
+    for source, destination in archive_files:
+        os.link(source, destination)
+    for source, _destination in archive_files:
+        source.unlink()
+    publish_soul_db(db_path, user_name, settings=settings)
+    logger.info("re-memorize: archived %s → %s", db_path.name, archive_path.name)
+
+
 async def memorize_endpoint(
     payload: dict[str, Any],
     background_tasks: BackgroundTasks,
@@ -1237,23 +1256,10 @@ async def memorize_endpoint(
                 if (uid, soul_id) in endpoint_ctx.consolidation_running:
                     raise HTTPException(status_code=409, detail="cannot rebuild during consolidation")
                 db_path = endpoint_ctx.sqlite_current_path(uid, soul_id)
-                if db_path is not None and db_path.exists():
-                    user_name = read_soul_name(db_path)
-                    ts = datetime.now(UTC).strftime("%y%m%d-%H%M%S")
-                    archive_path = db_path.with_suffix(f".bak-{ts}-{uuid4().hex}")
-                    archive_files = [(db_path, archive_path)]
-                    for wal_suffix in ("-wal", "-shm"):
-                        wal_file = db_path.with_name(db_path.name + wal_suffix)
-                        if wal_file.exists():
-                            archive_files.append((wal_file, archive_path.with_name(archive_path.name + wal_suffix)))
-                    # Publish every file without replacing backups before removing any source.
-                    for source, destination in archive_files:
-                        os.link(source, destination)
-                    for source, _destination in archive_files:
-                        source.unlink()
-                    publish_soul_db(db_path, user_name)
-                    ctx.logger.info("re-memorize: archived %s → %s", db_path.name, archive_path.name)
-                    endpoint_ctx.clear_cached_services()
+                with SOUL_DB_LOCK:
+                    if db_path is not None and db_path.exists():
+                        _rebuild_soul_db(db_path, ctx.logger)
+                        endpoint_ctx.clear_cached_services()
             # Acquire (or re-acquire after archive) the service so schema creation runs against
             # the correct file. Must happen after clear_cached_services() in the rebuild path.
             svc = endpoint_ctx.get_service_from_payload(safe)

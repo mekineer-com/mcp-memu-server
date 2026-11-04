@@ -1,6 +1,8 @@
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import PureWindowsPath
+from threading import Barrier
 from time import sleep
 
 import pytest
@@ -28,6 +30,116 @@ def client_for(tmp_path, *, with_owner=True):
 
 def post(client, name, consent=False, path="/souls", headers=None):
     return client.post(path, json={"soul_id": name, "use_existing": consent}, headers=headers)
+
+
+def test_read_soul_settings_does_not_create_missing_database(tmp_path):
+    path = tmp_path / "MissingSoul.db"
+    assert souls.read_soul_settings(path) == {}
+    assert not path.exists()
+
+
+def test_soul_settings_are_sparse_persistent_and_soul_scoped(tmp_path):
+    client, _ = client_for(tmp_path)
+    for name in ("TestSoul", "OtherSoul"):
+        assert post(client, name).status_code == 200
+    path = tmp_path / "TestSoul.db"
+    original = path.read_bytes()
+    endpoint = "/souls/TestSoul/settings"
+    assert client.get(endpoint).json() == {"settings": {}}
+    assert client.patch(endpoint, json={}).json() == {"settings": {}}
+    assert path.read_bytes() == original
+    with sqlite3.connect(path) as con:
+        assert not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'soul_settings'").fetchone()
+    for enabled in (False, True):
+        expected = {"settings": {"mental_health_addon": enabled}}
+        assert client.patch(endpoint, json=expected["settings"]).json() == expected
+        assert client.get(endpoint).json() == expected
+        assert client.get("/souls/OtherSoul/settings").json() == {"settings": {}}
+        # A new client reads the durable singleton, not client/process cache state.
+        fresh, _ = client_for(tmp_path, with_owner=False)
+        assert fresh.get(endpoint).json() == expected
+        with sqlite3.connect(path) as con:
+            rows = con.execute("SELECT id, settings FROM soul_settings").fetchall()
+        assert rows == [(1, json.dumps(expected["settings"]))]
+
+
+@pytest.mark.parametrize("body", [
+    {"mental_health_addon": value} for value in (None, 0, 1, "true", "false", [], {})
+] + [{"unknown": True}, {"mental_health_addon": True, "unknown": False}, [], None])
+def test_soul_settings_patch_rejects_invalid_values_without_writes(tmp_path, body):
+    client, _ = client_for(tmp_path)
+    post(client, "TestSoul")
+    path = tmp_path / "TestSoul.db"
+    original = path.read_bytes()
+    assert client.patch("/souls/TestSoul/settings", content=json.dumps(body),
+                        headers={"content-type": "application/json"}).status_code == 422
+    assert path.read_bytes() == original
+
+
+def test_settings_requests_never_create_missing_or_alias_souls(tmp_path):
+    client, _ = client_for(tmp_path)
+    post(client, "TestSoul")
+    (tmp_path / "Linked.db").symlink_to(tmp_path / "TestSoul.db")
+    original = (tmp_path / "TestSoul.db").read_bytes()
+    before = set(tmp_path.iterdir())
+    for name, status in (("MissingSoul", 404), ("testsoul", 409), ("memu", 409), ("Linked", 409)):
+        endpoint = f"/souls/{name}/settings"
+        assert client.get(endpoint).status_code == status
+        assert client.patch(endpoint, json={"mental_health_addon": True}).status_code == status
+    assert set(tmp_path.iterdir()) == before
+    assert (tmp_path / "TestSoul.db").read_bytes() == original
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_soul_settings_initialization_preserves_saved_choice(tmp_path, saved):
+    client, _ = client_for(tmp_path)
+    post(client, "TestSoul")
+    endpoint = "/souls/TestSoul/settings"
+    expected = {"settings": {"mental_health_addon": saved}}
+    assert client.patch(endpoint + "?initialize_only=true", json=expected["settings"]).json() == expected
+    assert client.patch(endpoint + "?initialize_only=true", json={"mental_health_addon": not saved}).json() == expected
+    assert client.patch(endpoint, json={}).json() == expected
+
+
+@pytest.mark.parametrize("both_initialize", [False, True])
+def test_soul_settings_initialization_race_is_atomic(tmp_path, both_initialize):
+    client, _ = client_for(tmp_path)
+    post(client, "TestSoul")
+    barrier = Barrier(2)
+    endpoint = "/souls/TestSoul/settings"
+
+    def save(initialize):
+        barrier.wait(timeout=5)
+        response = client.patch(
+            endpoint, params={"initialize_only": initialize or both_initialize},
+            json={"mental_health_addon": initialize},
+        )
+        assert response.status_code == 200
+        return response.json()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(save, (False, True)))
+    final = client.get(endpoint).json()
+    if both_initialize:
+        assert results[0] == results[1] == final
+    else:
+        assert final == {"settings": {"mental_health_addon": False}}
+
+
+@pytest.mark.asyncio
+async def test_runtime_undo_preserves_soul_settings():
+    scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
+    cid = "chat:settings-undo"
+    main._write_conversation_state(cid, **scope, updates={
+        "memory_cache": ["before", "latest"],
+        "undo_snapshot": {"turn_id": "settings-turn", "memory_cache_entry": "latest", "annulled_intentions": []},
+    })
+    client = TestClient(main.app)
+    endpoint = "/souls/TestSoul/settings"
+    assert client.patch(endpoint, json={"mental_health_addon": True}).status_code == 200
+    assert await main.conversation_turn_undo(cid, {"user": scope, "turn_id": "settings-turn"}) == {"status": "restored"}
+    assert client.get(endpoint).json() == {"settings": {"mental_health_addon": True}}
+    assert main._load_turn_state_and_soul_card(cid, **scope)[0]["memory_cache"] == ["before"]
 
 
 def test_exact_names_discovery_and_confirmation(tmp_path, monkeypatch):

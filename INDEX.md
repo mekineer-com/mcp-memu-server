@@ -60,7 +60,7 @@ mcp-memu-server/
 | `/version` | GET | Build / server instance identity |
 | `/admin/shutdown` | POST | Request graceful shutdown (drain mode) |
 | `/admin/shutdown/status` | GET | Shutdown progress + active request counts |
-| `/memorize` | POST | Extract memories from a frozen captured conversation. ST sends saved rows, original positions, `source_message_count` and `intent` (`manual`, `automatic`, `publish_only`); source publication precedes paid admission. Only accepted processing gets a task. `force=true` bypasses sleep-gap; explicit `rebuild=true` archives/resets the whole Soul DB and refiles only the requested conversation, preserving the Soul's name binding. Photos and other sources are not refiled; photo originals and terminal receipts remain unchanged. Rebuild briefly refuses while that Soul has registered photo-filing work. Other clients retain turn-driven auto-memorize. |
+| `/memorize` | POST | Extract memories from a frozen captured conversation. ST sends saved rows, original positions, `source_message_count` and `intent` (`manual`, `automatic`, `publish_only`); source publication precedes paid admission. Only accepted processing gets a task. `force=true` bypasses sleep-gap; explicit `rebuild=true` archives/resets the whole Soul DB and refiles only the requested conversation, preserving the Soul's name binding and settings. Photos and other sources are not refiled; photo originals and terminal receipts remain unchanged. Rebuild briefly refuses while that Soul has registered photo-filing work. Other clients retain turn-driven auto-memorize. |
 | `/imports/register` | POST | Register/reuse a stored imported chat. First registration fixes historical eligibility using scoped saved conversation segments; refuse it while memory work is running. Re-register never extends the bound or resets progress/errors. No model call. |
 | `/imports/validate` | POST | Validate new current rows against the actual turn allowance. Return the complete Soul-wide pending period, selected-source processed dates and prospective deferred-history status against the fixed bound. Unreadable sources fail validation. No model call, source insertion or Memorize scheduling. |
 | `/imports/process`, `/imports/retry` | POST | Start tracked historical work, returning promptly. Default one batch; `continuous=true` repeats successful bounded batches under one claim. Failure requires explicit Retry. |
@@ -68,7 +68,8 @@ mcp-memu-server/
 | `/imports/status` | GET | Scoped imported-chat checkpoint, error, matching task activity/continuation and its progress; `followup_error` exposes failed memory work after historical completion. Unrelated Soul work is not import activity. |
 | `/memorize/progress` | GET | Live memorize batch progress |
 | `/memorize/cancel` | POST | Cancel the running memorize batch |
-| `/retrieve` | POST | Query memories. Optional `as_of` for temporal triple filtering. |
+| `/retrieve` | POST | Query memories. Optional `as_of` for temporal triple filtering. Mental Health uses the Soul's saved preference, with explicit execution opt-out. |
+| `/souls/{soul_id}/settings` | GET, PATCH | Sparse per-Soul JSON preferences (currently only strict Boolean `mental_health_addon`); PATCH merges atomically, `initialize_only=true` fills missing keys only. Never creates a Soul DB; settings survive Rebuild and are outside Undo. |
 | `/graph` | GET | Recent memory graph (items + edges) for graph clients |
 | `/timeline` | GET | Entity relationship timeline |
 | `/conversation/{id}/retrieve` | POST | Retrieve + build turn prompt: enriches query with identity, categories, memory cache, intentions, and current-chat history before calling memu. |
@@ -220,7 +221,7 @@ the resulting instruction through token renewal; six tools and protocol stay unc
 | `app/services/service_factory.py` | `MemoryService` cache + construction, llm profile merge, config readers, profile-aware semantic-dedupe defaults (per embedding profile; numeric config values are operator recovery overrides only) |
 | `app/services/retrieve_orchestration.py` | Retrieve domain helpers: query/where extraction, identity-context builder, `_run_retrieve` implementation |
 | `app/services/sqlite_scope.py` | Scoped db-path resolution, scope `WHERE` builder, state-db lookup/write wrappers |
-| `app/services/souls.py` | Canonical per-soul SQLite identity metadata and shared local/Mentra discovery-create routes |
+| `app/services/souls.py` | Canonical per-soul SQLite identity metadata, sparse JSON settings and shared local/Mentra discovery-create routes |
 | `app/services/crud_endpoints.py` | CRUD endpoint logic: categories, intentions, relationships, narrative suggestion, conversation state, clear |
 | `app/services/conversation_id.py` | WhatsApp group ID canonicalization to `whatsapp:group:<group@g.us>`. Called at all entrypoints — do not bypass or per-sender aliases will split state. |
 | `app/services/mcp_tools.py` | MCP-facing wrapper contracts (`memu_*`) |

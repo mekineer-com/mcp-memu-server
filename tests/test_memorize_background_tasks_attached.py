@@ -22,7 +22,9 @@ import json
 import sqlite3
 from datetime import UTC, datetime
 from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from uuid import UUID
 
 import pytest
@@ -565,9 +567,9 @@ def test_rebuild_archives_db_and_service_reacquired_after_archive(
     call_order: list[str] = []
     publish = memorize_endpoint.publish_soul_db
 
-    def record_publish(path, user_name):
+    def record_publish(path, user_name, **kwargs):
         call_order.append("published")
-        return publish(path, user_name)
+        return publish(path, user_name, **kwargs)
 
     monkeypatch.setattr(memorize_endpoint, "publish_soul_db", record_publish)
 
@@ -593,6 +595,7 @@ def test_rebuild_archives_db_and_service_reacquired_after_archive(
 
     # Fabricated sidecar bytes test archival, not SQLite's journal reader.
     monkeypatch.setattr(memorize_endpoint, "read_soul_name", lambda _path: "DifferentHuman")
+    monkeypatch.setattr(memorize_endpoint, "read_soul_settings", lambda _path: {})
     monkeypatch.setattr(souls, "read_soul_name", lambda _path: "DifferentHuman")
     archives = []
     for index in (1, 2):
@@ -639,17 +642,55 @@ def test_rebuild_archives_db_and_service_reacquired_after_archive(
     }
 
 
-def test_rebuild_preserves_display_name_with_real_service_reacquisition(client, monkeypatch):
+@pytest.mark.parametrize("settings", [
+    {}, {"mental_health_addon": False}, {"mental_health_addon": True},
+    {"mental_health_addon": True, "reserved": {"opaque": [1, "retain"]}},
+])
+def test_rebuild_preserves_display_name_and_settings_with_real_service_reacquisition(client, monkeypatch, settings):
     owner.create_owner(main_module._CONFIG, "TestOwner")
-    souls.publish_soul_db(souls._path(main_module._CONFIG, "TestSoul"), "DifferentHuman")
+    souls.publish_soul_db(souls._path(main_module._CONFIG, "TestSoul"), "DifferentHuman", settings=settings)
     db_path = main_module._sqlite_current_path("TestOwner", "TestSoul")
     monkeypatch.setattr(main_module._memorize_endpoint, "run_memorize_segments", _noop_run)
     response = client.post("/memorize?rebuild=true", json=_make_stub_payload("TestOwner", "TestSoul", "chat:rebuild"))
     assert response.status_code == 202, response.text
     assert souls.read_soul_name(db_path) == "DifferentHuman"
+    assert souls.read_soul_settings(db_path) == settings
     assert len(list(db_path.parent.glob("TestSoul.bak-*"))) == 1
     service = main_module._get_service_from_payload({"user": {"user_id": "TestOwner", "soul_id": "TestSoul"}})
     assert service.user_config.user_name == "DifferentHuman"
+
+
+def test_rebuild_serializes_settings_patch_with_database_replacement(client, monkeypatch):
+    owner.create_owner(main_module._CONFIG, "TestOwner")
+    path = souls._path(main_module._CONFIG, "TestSoul")
+    souls.publish_soul_db(path, "TestOwner", settings={"mental_health_addon": False})
+    monkeypatch.setattr(memorize_endpoint, "run_memorize_segments", _noop_run)
+    replacing, release, saving = Event(), Event(), Event()
+    publish = memorize_endpoint.publish_soul_db
+
+    def delayed_publish(*args, **kwargs):
+        replacing.set()
+        assert release.wait(timeout=5)
+        return publish(*args, **kwargs)
+
+    def patch_settings():
+        saving.set()
+        return client.patch("/souls/TestSoul/settings", json={"mental_health_addon": True})
+
+    monkeypatch.setattr(memorize_endpoint, "publish_soul_db", delayed_publish)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        rebuilding = pool.submit(client.post, "/memorize?rebuild=true",
+                                 json=_make_stub_payload("TestOwner", "TestSoul", "chat:settings-race"))
+        try:
+            assert replacing.wait(timeout=5)
+            patching = pool.submit(patch_settings)
+            assert saving.wait(timeout=5)
+            assert not patching.done()
+        finally:
+            release.set()
+        assert rebuilding.result(timeout=5).status_code == 202
+        assert patching.result(timeout=5).json() == {"settings": {"mental_health_addon": True}}
+    assert souls.read_soul_settings(path) == {"mental_health_addon": True}
 
 
 @pytest.mark.asyncio

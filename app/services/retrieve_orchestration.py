@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import sqlite3
 import time
+from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException
@@ -15,6 +16,7 @@ from app.services.intention_state import (
     normalize_memory_cache as _normalize_memory_cache_impl,
 )
 from app.services.payload import _canonicalize_scope_where, _extract_scope, _pick_str
+from app.services.souls import read_soul_settings
 from app.services.turn_contract import (
     build_conversations_block,
     format_time_anchor as _format_time_anchor,
@@ -42,14 +44,14 @@ def _extract_trace_id(payload: dict[str, Any]) -> str | None:
     return trace_id or None
 
 
-def _mental_health_query_enabled(payload: dict[str, Any], config: dict[str, Any]) -> bool:
+def _mental_health_query_enabled(payload: dict[str, Any], db_path: Path | None) -> bool:
     if "mental_health_addon" in payload:
         value = payload.get("mental_health_addon")
         if not isinstance(value, bool):
             raise HTTPException(status_code=400, detail="'mental_health_addon' must be a boolean")
-        return value
-    retrieve_cfg = config.get("retrieve") if isinstance(config.get("retrieve"), dict) else {}
-    return bool(retrieve_cfg.get("mental_health_query", False))
+        if not value:
+            return False
+    return read_soul_settings(db_path).get("mental_health_addon") is True
 
 
 def _extract_retrieve_where(payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -238,7 +240,8 @@ async def _run_retrieve(
     force_retrieve = _extract_force_retrieve(safe)
     trace_id = _extract_trace_id(safe)
     as_of = parse_as_of_datetime(safe.get("as_of"))
-    mental_health_enabled = _mental_health_query_enabled(safe, config)
+    db_path = sqlite_current_path(scope["user_id"], scope["soul_id"])
+    mental_health_enabled = _mental_health_query_enabled(safe, db_path)
     read_only_retrieve = bool(safe.get("_read_only_retrieve", False))
 
     soul_id = str((scope or {}).get("soul_id") or "").strip()
