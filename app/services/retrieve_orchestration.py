@@ -208,7 +208,6 @@ async def _run_retrieve(
     procedural_module: Any,
     procedural_yaml_dir: Callable[[dict[str, Any]], Any],
     procedural_db_path: Callable[[dict[str, Any]], Any],
-    procedural_should_ingest: Callable[[Any, Any], bool],
     config: dict[str, Any],
     logger: Any,
     anchor_context: str | None = None,
@@ -288,7 +287,7 @@ async def _run_retrieve(
         if mh_query:
             yaml_dir = procedural_yaml_dir(config)
             procedural_db = procedural_db_path(config)
-            if not read_only_retrieve and procedural_should_ingest(procedural_db, yaml_dir):
+            if not read_only_retrieve:
                 try:
                     await procedural_module.ingest(svc, procedural_db, yaml_dir)
                 except Exception:

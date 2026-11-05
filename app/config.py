@@ -370,15 +370,6 @@ def procedural_db_path(cfg: dict[str, Any]) -> Path:
     return resolve_cfg_path(raw)
 
 
-def procedural_should_ingest(db_path: Path, yaml_dir: Path) -> bool:
-    if not yaml_dir.exists():
-        return False
-    if not db_path.exists():
-        return True
-    db_mtime = db_path.stat().st_mtime
-    return any(yf.stat().st_mtime > db_mtime for yf in yaml_dir.glob("*.yaml"))
-
-
 def sanitize_db_filename(name: str) -> str:
     s = str(name or "").strip()
     s = re.sub(r"[^A-Za-z0-9._-]+", "_", s)

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 import sqlite3
 import sys
 from datetime import UTC, datetime, timedelta, timezone
@@ -1830,6 +1831,9 @@ async def test_run_retrieve_read_only_skips_state_write_and_procedural_ingest(tm
     class FakeProcedural:
         expected_embedding_model: str | None = None
 
+        async def ingest(self, *_args, **_kwargs):
+            pytest.fail("Read-only retrieval must not ingest guidance")
+
         def lookup(self, *_args: Any, **kwargs: Any) -> list[Any]:
             self.expected_embedding_model = kwargs.get("expected_embedding_model")
             return [({"id": "grounding", "summary": "Pause and breathe."}, 0.8)]
@@ -1856,7 +1860,6 @@ async def test_run_retrieve_read_only_skips_state_write_and_procedural_ingest(tm
         procedural_module=procedural,
         procedural_yaml_dir=lambda _cfg: tmp_path,
         procedural_db_path=lambda _cfg: tmp_path / "procedural.db",
-        procedural_should_ingest=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("ingest check must be suppressed")),
         config={
             "llm": {"embedding": {}},
         },
@@ -1868,6 +1871,71 @@ async def test_run_retrieve_read_only_skips_state_write_and_procedural_ingest(tm
     assert out["result"]["items"] == [{
         "id": "grounding", "summary": "Pause and breathe.", "memory_type": "procedural", "score": 0.8,
     }]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing_cache", [False, True])
+@pytest.mark.parametrize("failure", ["provider", "short_response"])
+async def test_run_retrieve_recovers_failed_procedural_ingest(
+    tmp_path, monkeypatch, caplog, existing_cache, failure,
+):
+    from fastapi.testclient import TestClient
+
+    main._sqlite_current_path("TestOwner", "TestSoul")
+    assert TestClient(main.app).patch(
+        "/souls/TestSoul/settings", json={"mental_health_addon": True},
+    ).status_code == 200
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    source = corpus / "mental_health.yaml"
+    database = tmp_path / "procedural.db"
+    monkeypatch.setitem(main._CONFIG, "procedural", {"yaml_dir": str(corpus), "db_path": str(database)})
+
+    class FakeService(AnchorService):
+        llm_profiles = SimpleNamespace(profiles={"embedding": SimpleNamespace(
+            embed_model=retrieve_orchestration.EMBEDDING_MODEL,
+        )})
+        failure = None
+        corpus_calls = 0
+
+        async def retrieve(self, *_args, **_kwargs):
+            return {"items": [], "mental_health_query": "Fictional query"}
+
+        async def embed(self, texts, **_kwargs):
+            if len(texts) == 2:
+                self.corpus_calls += 1
+                fail, self.failure = self.failure, None
+                if fail == "provider":
+                    raise RuntimeError("Fictional embedding outage")
+                if fail == "short_response":
+                    return [[1.0, 0.0]]
+            return [[1.0, 0.0] for _ in texts]
+
+    svc = FakeService()
+    monkeypatch.setattr(main, "_get_service_from_payload", lambda *_a, **_k: svc)
+    source.write_text("- id: a\n  summary: Original guidance\n- id: b\n  summary: Other original guidance\n")
+    if existing_cache:
+        await main._procedural.ingest(svc, database, corpus)
+    source.write_text("- id: a\n  summary: Updated guidance\n- id: b\n  summary: Other updated guidance\n")
+    # Old source timestamps must not disguise missing or uncommitted content.
+    os.utime(source, (1, 1))
+    svc.failure = failure
+    payload = {"query": "hello", "user": {"user_id": "TestOwner", "soul_id": "TestSoul"}}
+
+    first = await main._run_retrieve(payload)
+    assert [item["summary"] for item in first["result"]["items"]] == (["Original guidance"] if existing_cache else [])
+    assert "procedural ingest failed" in caplog.text
+    with sqlite3.connect(database) as con:
+        assert con.execute("SELECT id, summary FROM procedural_memory_items ORDER BY id").fetchall() == (
+            [("a", "Original guidance"), ("b", "Other original guidance")] if existing_cache else []
+        )
+
+    second = await main._run_retrieve(payload)
+    assert second["result"]["items"][0]["summary"] == "Updated guidance"
+    corpus_calls = svc.corpus_calls
+    third = await main._run_retrieve(payload)
+    assert third["result"]["items"][0]["summary"] == "Updated guidance"
+    assert svc.corpus_calls == corpus_calls, "Unchanged guidance must not be re-embedded"
 
 
 @pytest.mark.asyncio
@@ -1898,7 +1966,6 @@ async def test_run_retrieve_reads_soul_state_before_conversation_exists(tmp_path
         procedural_module=SimpleNamespace(),
         procedural_yaml_dir=lambda _cfg: tmp_path,
         procedural_db_path=lambda _cfg: tmp_path / "procedural.db",
-        procedural_should_ingest=lambda *_a, **_k: False,
         config={},
         logger=SimpleNamespace(exception=lambda *_a, **_k: None),
     )
