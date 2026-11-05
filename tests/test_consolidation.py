@@ -363,13 +363,12 @@ async def test_anchor_then_weekly_stages_prepare_writes_only_after_both_validate
     await prepare_dossier_consolidation_context(
         svc, inputs=inputs, soul_id="TestSoul", user_id="TestUser"
     )
-    if removal == "Unknown goal" or (removal and duplicate):
+    if removal == "Unknown goal":
         async def no_embed(*_args, **_kwargs):
             pytest.fail("Invalid removal must fail before embedding")
 
         svc.embed = no_embed
-        reason = "Life-goal removals must not repeat" if duplicate else "Life-goal removal does not match"
-        with pytest.raises(ValueError, match=reason):
+        with pytest.raises(ValueError, match="Life-goal removal does not match"):
             await run_consolidation_llm(svc, inputs=inputs, soul_id="TestSoul", user_id="TestUser")
         assert [call for call in svc.calls if call[0] == "chat"] == [("chat", "anchors")]
         assert not [call for call in svc.calls if call[0] == "prepare_anchor"]
@@ -383,6 +382,7 @@ async def test_anchor_then_weekly_stages_prepare_writes_only_after_both_validate
     assert [call[1] for call in svc.calls if call[0] == "prepare_anchor"] == ["soul", "user"]
     assert out["intentions_snapshot"] == []
     assert out["intentions_replacement"] == []
+    assert out["life_goal_remove"] == ([removal] if removal else [])
     assert "Description: soul description" in svc.prompts[0]
 
 
