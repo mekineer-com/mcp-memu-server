@@ -27,8 +27,15 @@ from app.services.owner import read_owner, validate_user_id
 from app.services import soul_state
 
 
-# Settings writes and database replacement must not lose each other's changes.
-SOUL_DB_LOCK = threading.RLock()
+# Settings writes and replacement share a lock, without blocking other Souls.
+_SOUL_DB_LOCKS: dict[tuple[Path, str], Any] = {}
+_SOUL_DB_LOCKS_LOCK = threading.Lock()
+
+
+def soul_db_lock(path: Path) -> Any:
+    key = (path.parent.resolve(), path.name.casefold())
+    with _SOUL_DB_LOCKS_LOCK:
+        return _SOUL_DB_LOCKS.setdefault(key, threading.RLock())
 
 
 class SoulCreate(BaseModel):
@@ -60,8 +67,10 @@ def _write_soul_settings(con: sqlite3.Connection, settings: dict[str, Any]) -> N
 
 def read_soul_settings(path: Path | None) -> dict[str, Any]:
     """Read sparse preferences without creating a database, table or default."""
-    with SOUL_DB_LOCK:
-        if path is None or not path.exists():
+    if path is None:
+        return {}
+    with soul_db_lock(path):
+        if not path.exists():
             return {}
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as con:
             return _read_soul_settings(con)
@@ -162,7 +171,7 @@ def create_soul(config: dict[str, Any], body: SoulCreate) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail="OpenAlma owner has not been created")
     if owner_id.casefold() == soul_id.casefold():
         raise HTTPException(status_code=422, detail="Soul name must differ from the owner name")
-    with SOUL_DB_LOCK:
+    with soul_db_lock(_path(config, soul_id)):
         path = _path(config, soul_id)
         created = False
         if not path.exists():
@@ -200,13 +209,13 @@ def register_soul_routes(
 
     @app.get(f"{prefix}/souls/{{soul_id}}/settings")
     def soul_settings(soul_id: str) -> dict[str, Any]:
-        with SOUL_DB_LOCK:
+        with soul_db_lock(_path(get_config(), _soul_id(soul_id))):
             return {"settings": read_soul_settings(settings_path(soul_id))}
 
     @app.patch(f"{prefix}/souls/{{soul_id}}/settings")
     def soul_settings_patch(soul_id: str, body: SoulSettingsPatch, initialize_only: bool = False) -> dict[str, Any]:
         patch = body.model_dump(exclude_unset=True)
-        with SOUL_DB_LOCK:
+        with soul_db_lock(_path(get_config(), _soul_id(soul_id))):
             path = settings_path(soul_id)
             with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True)) as con, con:
                 con.execute("BEGIN IMMEDIATE")

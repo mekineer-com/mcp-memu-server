@@ -20,7 +20,7 @@ from app.config import validate_soul_id
 from app.services.conversation_id import canonical_conversation_id
 from app.services.payload import _label_owner_messages, message_ts_ms
 from app.services.state import conversation_state_from_row, conversation_state_row, effective_digest_cursor_from_row
-from app.services.souls import SOUL_DB_LOCK, read_soul_name, read_soul_settings, publish_soul_db
+from app.services.souls import soul_db_lock, read_soul_name, read_soul_settings, publish_soul_db
 
 
 def write_segment_phase(
@@ -1168,7 +1168,9 @@ def unmemorized_sleep_gap_detected(
 
 
 def _rebuild_soul_db(db_path: Path | None, safe: dict[str, Any], endpoint_ctx: MemorizeEndpointContext) -> Any:
-    with SOUL_DB_LOCK:
+    if db_path is None:
+        return endpoint_ctx.get_service_from_payload(safe)
+    with soul_db_lock(db_path):
         if db_path is not None and db_path.exists():
             user_name = read_soul_name(db_path)
             settings = read_soul_settings(db_path)
@@ -1184,7 +1186,8 @@ def _rebuild_soul_db(db_path: Path | None, safe: dict[str, Any], endpoint_ctx: M
                 os.link(source, destination)
             for source, _destination in archive_files:
                 source.unlink()
-            publish_soul_db(db_path, user_name, settings=settings)
+            if not publish_soul_db(db_path, user_name, settings=settings):
+                raise RuntimeError(f"Rebuild could not publish {db_path}; original database archived at {archive_path}")
             endpoint_ctx.base.logger.info("re-memorize: archived %s → %s", db_path.name, archive_path.name)
             endpoint_ctx.clear_cached_services()
         return endpoint_ctx.get_service_from_payload(safe)

@@ -32,6 +32,19 @@ def post(client, name, consent=False, path="/souls", headers=None):
     return client.post(path, json={"soul_id": name, "use_existing": consent}, headers=headers)
 
 
+def test_settings_for_another_soul_do_not_wait_for_a_busy_database(tmp_path):
+    client, cfg = client_for(tmp_path)
+    post(client, "Fable")
+    post(client, "Nimbus")
+    path = souls._path(cfg, "Fable")
+    assert souls.soul_db_lock(path) is souls.soul_db_lock(path.with_name("fable.db"))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with souls.soul_db_lock(path):
+            response = pool.submit(client.patch, "/souls/Nimbus/settings", json={"mental_health_addon": True}).result(timeout=2)
+            assert response.json() == {"settings": {"mental_health_addon": True}}
+    assert client.get("/souls/Fable/settings").json() == {"settings": {}}
+
+
 def test_read_soul_settings_does_not_create_missing_database(tmp_path):
     path = tmp_path / "MissingSoul.db"
     assert souls.read_soul_settings(path) == {}

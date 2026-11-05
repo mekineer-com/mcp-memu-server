@@ -654,9 +654,10 @@ def test_rebuild_preserves_display_name_and_settings_with_real_service_reacquisi
     get_service = main_module._get_service_from_payload
 
     def probe_settings_lock():
-        acquired = souls.SOUL_DB_LOCK.acquire(blocking=False)
+        lock = souls.soul_db_lock(db_path)
+        acquired = lock.acquire(blocking=False)
         if acquired:
-            souls.SOUL_DB_LOCK.release()
+            lock.release()
         return acquired
 
     def reacquire(*args, **kwargs):
@@ -716,6 +717,23 @@ async def test_rebuild_wait_keeps_loop_responsive_and_drains_on_cancellation(mon
     assert souls.read_soul_settings(path) == {"mental_health_addon": True}
 
 
+def test_rebuild_reports_a_lost_publish_with_the_archive_path(client, monkeypatch, capsys):
+    owner.create_owner(main_module._CONFIG, "TestOwner")
+    path = souls._path(main_module._CONFIG, "TestSoul")
+    souls.publish_soul_db(path, "TestOwner", settings={"mental_health_addon": True})
+    def occupied(destination, *_args, **_kwargs):
+        destination.touch()
+        return False
+    monkeypatch.setattr(memorize_endpoint, "publish_soul_db", occupied)
+    response = client.post("/memorize?rebuild=true", json=_make_stub_payload("TestOwner", "TestSoul", "chat:publish-race"))
+    assert response.status_code == 500
+    archive, = (candidate for candidate in path.parent.glob("TestSoul.bak-*")
+                if not candidate.name.endswith(("-wal", "-shm")))
+    assert str(archive) in capsys.readouterr().err
+    assert souls.read_soul_name(archive) == "TestOwner"
+    assert souls.read_soul_settings(archive) == {"mental_health_addon": True}
+
+
 def test_rebuild_serializes_settings_patch_with_database_replacement(client, monkeypatch):
     owner.create_owner(main_module._CONFIG, "TestOwner")
     path = souls._path(main_module._CONFIG, "TestSoul")
@@ -729,9 +747,16 @@ def test_rebuild_serializes_settings_patch_with_database_replacement(client, mon
         assert release.wait(timeout=5)
         return publish(*args, **kwargs)
 
-    def patch_settings():
-        saving.set()
-        return client.patch("/souls/TestSoul/settings", json={"mental_health_addon": True})
+    lock_for = souls.soul_db_lock
+    lock = lock_for(path)
+    class ObservedLock:
+        def __enter__(self):
+            if replacing.is_set():
+                saving.set()
+            return lock.__enter__()
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
+    monkeypatch.setattr(souls, "soul_db_lock", lambda requested: ObservedLock() if requested == path else lock_for(requested))
 
     monkeypatch.setattr(memorize_endpoint, "publish_soul_db", delayed_publish)
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -739,7 +764,7 @@ def test_rebuild_serializes_settings_patch_with_database_replacement(client, mon
                                  json=_make_stub_payload("TestOwner", "TestSoul", "chat:settings-race"))
         try:
             assert replacing.wait(timeout=5)
-            patching = pool.submit(patch_settings)
+            patching = pool.submit(client.patch, "/souls/TestSoul/settings", json={"mental_health_addon": True})
             assert saving.wait(timeout=5)
             assert not patching.done()
         finally:
@@ -885,6 +910,18 @@ async def test_reply_publication_tracks_rebuild_without_invalidating_active_sett
         assert archived_memories == 0
         assert json.loads(archived_intentions) == intentions
         assert json.loads(archived_cache) == ["before rebuild"]
+        fresh_service = main_module._get_service_from_payload(payload, operation="st_reply")
+        with fresh_service.database._sessions.engine.connect() as connection:
+            connection.exec_driver_sql("SELECT user_name FROM soul_state").fetchone()
+        with sqlite3.connect(path) as connection:
+            souls._write_soul_settings(connection, {"mental_health_addon": True})
+        connection.close()
+        assert Path(str(path) + "-wal").exists()
+        old_service.database.close()
+        assert souls.read_soul_settings(path) == {"mental_health_addon": True}
+        with sqlite3.connect(path) as connection:
+            assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        connection.close()
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
