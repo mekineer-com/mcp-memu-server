@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 import sqlite3
 import time
@@ -240,7 +241,7 @@ async def _run_retrieve(
     trace_id = _extract_trace_id(safe)
     as_of = parse_as_of_datetime(safe.get("as_of"))
     db_path = sqlite_current_path(scope["user_id"], scope["soul_id"])
-    mental_health_enabled = _mental_health_query_enabled(safe, db_path)
+    mental_health_enabled = await asyncio.to_thread(_mental_health_query_enabled, safe, db_path)
     read_only_retrieve = bool(safe.get("_read_only_retrieve", False))
 
     soul_id = str((scope or {}).get("soul_id") or "").strip()

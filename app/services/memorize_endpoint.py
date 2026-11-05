@@ -1165,23 +1165,27 @@ def unmemorized_sleep_gap_detected(
     return bool(eligible_splits)
 
 
-def _rebuild_soul_db(db_path: Path, logger: Any) -> None:
-    user_name = read_soul_name(db_path)
-    settings = read_soul_settings(db_path)
-    ts = datetime.now(UTC).strftime("%y%m%d-%H%M%S")
-    archive_path = db_path.with_suffix(f".bak-{ts}-{uuid4().hex}")
-    archive_files = [(db_path, archive_path)]
-    for wal_suffix in ("-wal", "-shm"):
-        wal_file = db_path.with_name(db_path.name + wal_suffix)
-        if wal_file.exists():
-            archive_files.append((wal_file, archive_path.with_name(archive_path.name + wal_suffix)))
-    # Publish every file without replacing backups before removing any source.
-    for source, destination in archive_files:
-        os.link(source, destination)
-    for source, _destination in archive_files:
-        source.unlink()
-    publish_soul_db(db_path, user_name, settings=settings)
-    logger.info("re-memorize: archived %s → %s", db_path.name, archive_path.name)
+def _rebuild_soul_db(db_path: Path | None, safe: dict[str, Any], endpoint_ctx: MemorizeEndpointContext) -> Any:
+    with SOUL_DB_LOCK:
+        if db_path is not None and db_path.exists():
+            user_name = read_soul_name(db_path)
+            settings = read_soul_settings(db_path)
+            ts = datetime.now(UTC).strftime("%y%m%d-%H%M%S")
+            archive_path = db_path.with_suffix(f".bak-{ts}-{uuid4().hex}")
+            archive_files = [(db_path, archive_path)]
+            for wal_suffix in ("-wal", "-shm"):
+                wal_file = db_path.with_name(db_path.name + wal_suffix)
+                if wal_file.exists():
+                    archive_files.append((wal_file, archive_path.with_name(archive_path.name + wal_suffix)))
+            # Publish every file without replacing backups before removing any source.
+            for source, destination in archive_files:
+                os.link(source, destination)
+            for source, _destination in archive_files:
+                source.unlink()
+            publish_soul_db(db_path, user_name, settings=settings)
+            endpoint_ctx.base.logger.info("re-memorize: archived %s → %s", db_path.name, archive_path.name)
+            endpoint_ctx.clear_cached_services()
+        return endpoint_ctx.get_service_from_payload(safe)
 
 
 async def memorize_endpoint(
@@ -1256,13 +1260,21 @@ async def memorize_endpoint(
                 if (uid, soul_id) in endpoint_ctx.consolidation_running:
                     raise HTTPException(status_code=409, detail="cannot rebuild during consolidation")
                 db_path = endpoint_ctx.sqlite_current_path(uid, soul_id)
-                with SOUL_DB_LOCK:
-                    if db_path is not None and db_path.exists():
-                        _rebuild_soul_db(db_path, ctx.logger)
-                        endpoint_ctx.clear_cached_services()
-            # Acquire (or re-acquire after archive) the service so schema creation runs against
-            # the correct file. Must happen after clear_cached_services() in the rebuild path.
-            svc = endpoint_ctx.get_service_from_payload(safe)
+                rebuilding = asyncio.get_running_loop().run_in_executor(None, _rebuild_soul_db, db_path, safe, endpoint_ctx)
+                cancelled = None
+                # Keep the work claim until filesystem replacement and reopening finish.
+                while True:
+                    try:
+                        svc = await asyncio.shield(rebuilding)
+                        break
+                    except asyncio.CancelledError as exc:
+                        if rebuilding.cancelled():
+                            raise
+                        cancelled = exc
+                if cancelled is not None:
+                    raise cancelled
+            else:
+                svc = endpoint_ctx.get_service_from_payload(safe)
             storage_dir = endpoint_ctx.get_storage_dir(endpoint_ctx.get_config())
             chats_dir = (storage_dir / "st_chats").resolve()
             chat_dir, chat_key, chat_key_source = resolve_chat_storage_dir(

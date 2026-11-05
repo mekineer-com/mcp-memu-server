@@ -3239,6 +3239,37 @@ def test_run_retrieve_uses_soul_mental_health_preference_with_execution_opt_out(
     assert souls.read_soul_settings(db_path) == before
 
 
+@pytest.mark.asyncio
+async def test_run_retrieve_settings_wait_keeps_event_loop_responsive(monkeypatch):
+    from threading import Event
+
+    entered, release, timed_out = Event(), Event(), Event()
+
+    def held_settings_read(_path):
+        entered.set()
+        if not release.wait(timeout=3):
+            timed_out.set()
+        return {"mental_health_addon": True}
+
+    class FakeService(AnchorService):
+        async def retrieve(self, *_args, **kwargs):
+            assert kwargs["mental_health_enabled"] is True
+            return {"items": []}
+
+    monkeypatch.setattr(retrieve_orchestration, "read_soul_settings", held_settings_read)
+    monkeypatch.setattr(main, "_get_service_from_payload", lambda *_a, **_k: FakeService())
+    running = asyncio.create_task(main._run_retrieve({
+        "query": "hello", "user": {"user_id": "TestOwner", "soul_id": "TestSoul"},
+    }))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        assert not timed_out.is_set(), "The event loop must run while the settings read is waiting"
+        assert not running.done()
+    finally:
+        release.set()
+        await running
+
+
 def test_run_retrieve_forwards_force_retrieve(
     monkeypatch: pytest.MonkeyPatch,
 ):

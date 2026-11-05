@@ -651,13 +651,69 @@ def test_rebuild_preserves_display_name_and_settings_with_real_service_reacquisi
     souls.publish_soul_db(souls._path(main_module._CONFIG, "TestSoul"), "DifferentHuman", settings=settings)
     db_path = main_module._sqlite_current_path("TestOwner", "TestSoul")
     monkeypatch.setattr(main_module._memorize_endpoint, "run_memorize_segments", _noop_run)
+    get_service = main_module._get_service_from_payload
+
+    def probe_settings_lock():
+        acquired = souls.SOUL_DB_LOCK.acquire(blocking=False)
+        if acquired:
+            souls.SOUL_DB_LOCK.release()
+        return acquired
+
+    def reacquire(*args, **kwargs):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert not pool.submit(probe_settings_lock).result(timeout=3), "Service initialization must finish before settings writes resume"
+        return get_service(*args, **kwargs)
+
+    monkeypatch.setattr(main_module, "_get_service_from_payload", reacquire)
     response = client.post("/memorize?rebuild=true", json=_make_stub_payload("TestOwner", "TestSoul", "chat:rebuild"))
     assert response.status_code == 202, response.text
     assert souls.read_soul_name(db_path) == "DifferentHuman"
     assert souls.read_soul_settings(db_path) == settings
     assert len(list(db_path.parent.glob("TestSoul.bak-*"))) == 1
-    service = main_module._get_service_from_payload({"user": {"user_id": "TestOwner", "soul_id": "TestSoul"}})
+    service = get_service({"user": {"user_id": "TestOwner", "soul_id": "TestSoul"}})
     assert service.user_config.user_name == "DifferentHuman"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_rebuild_wait_keeps_loop_responsive_and_drains_on_cancellation(monkeypatch, shutdown):
+    owner.create_owner(main_module._CONFIG, "TestOwner")
+    path = souls._path(main_module._CONFIG, "TestSoul")
+    souls.publish_soul_db(path, "TestOwner", settings={"mental_health_addon": True})
+    entered, release, timed_out = Event(), Event(), Event()
+    publish = memorize_endpoint.publish_soul_db
+
+    def held_publish(*args, **kwargs):
+        entered.set()
+        if not release.wait(timeout=3):
+            timed_out.set()
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(memorize_endpoint, "publish_soul_db", held_publish)
+    monkeypatch.setattr(main_module, "_get_service_from_payload", lambda *_a, **_k: object())
+    tasks = BackgroundTasks()
+    marker = main_module._memorize_lock_key("TestOwner", "TestSoul")
+    existing_tasks = asyncio.all_tasks()
+    running = asyncio.create_task(main_module.memorize(
+        _make_stub_payload("TestOwner", "TestSoul", "chat:rebuild-cancel"), tasks, rebuild=True,
+    ))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        assert not timed_out.is_set(), "Rebuild must not block the event loop"
+        for _ in range(2):
+            for pending in (asyncio.all_tasks() - existing_tasks if shutdown else {running}):
+                pending.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not running.done(), "Cancellation must retain ownership while replacement is running"
+            assert marker in main_module._FORCED_MEMORIZE_INFLIGHT
+    finally:
+        release.set()
+        result = await asyncio.gather(running, return_exceptions=True)
+    assert isinstance(result[0], asyncio.CancelledError)
+    assert marker not in main_module._FORCED_MEMORIZE_INFLIGHT
+    assert not tasks.tasks, "Cancelled Rebuild must not schedule paid Memorize"
+    assert souls.read_soul_settings(path) == {"mental_health_addon": True}
 
 
 def test_rebuild_serializes_settings_patch_with_database_replacement(client, monkeypatch):
