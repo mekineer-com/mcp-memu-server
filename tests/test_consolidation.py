@@ -343,9 +343,12 @@ async def test_consolidation_preflight_reserves_output_ceiling() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("removal", [None, "Stay curious", "Old goal", "Unknown goal"])
+@pytest.mark.parametrize("removal,expected", [
+    (None, []), ("Stay curious", ["Stay curious"]), ("Old goal", ["Old goal"]),
+    ("Unknown goal", []), ("mixed", ["Stay curious"]),
+])
 @pytest.mark.parametrize("duplicate", [False, True])
-async def test_anchor_then_weekly_stages_prepare_writes_only_after_both_validate(removal, duplicate) -> None:
+async def test_anchor_then_weekly_stages_prepare_writes_only_after_both_validate(removal, expected, duplicate, caplog) -> None:
     svc = _DossierContextService()
     inputs = _inputs()
     inputs["removed_life_goals"] = ["Old goal"]
@@ -354,25 +357,17 @@ async def test_anchor_then_weekly_stages_prepare_writes_only_after_both_validate
     async def chat(prompt, **kwargs):
         raw = await original_chat(prompt, **kwargs)
         if removal and kwargs["step"] == "anchors":
+            removals = ["Stay curious", "Unknown goal"] if removal == "mixed" else [removal]
             return raw.replace('<life_goals action="keep"><add></add><remove></remove></life_goals>',
                                '<life_goals action="update">'
-                               + f'<remove>{removal}</remove>' * (2 if duplicate else 1) + '</life_goals>')
+                               + "".join(f'<remove>{text}</remove>' for text in removals) * (2 if duplicate else 1)
+                               + '</life_goals>')
         return raw
 
     svc.chat = chat
     await prepare_dossier_consolidation_context(
         svc, inputs=inputs, soul_id="TestSoul", user_id="TestUser"
     )
-    if removal == "Unknown goal":
-        async def no_embed(*_args, **_kwargs):
-            pytest.fail("Invalid removal must fail before embedding")
-
-        svc.embed = no_embed
-        with pytest.raises(ValueError, match="Life-goal removal does not match"):
-            await run_consolidation_llm(svc, inputs=inputs, soul_id="TestSoul", user_id="TestUser")
-        assert [call for call in svc.calls if call[0] == "chat"] == [("chat", "anchors")]
-        assert not [call for call in svc.calls if call[0] == "prepare_anchor"]
-        return
     out = await run_consolidation_llm(
         svc, inputs=inputs, soul_id="TestSoul", user_id="TestUser"
     )
@@ -382,7 +377,9 @@ async def test_anchor_then_weekly_stages_prepare_writes_only_after_both_validate
     assert [call[1] for call in svc.calls if call[0] == "prepare_anchor"] == ["soul", "user"]
     assert out["intentions_snapshot"] == []
     assert out["intentions_replacement"] == []
-    assert out["life_goal_remove"] == ([removal] if removal else [])
+    assert out["life_goal_remove"] == expected
+    if removal in {"Unknown goal", "mixed"}:
+        assert "skipping unmatched life-goal removal 'Unknown goal'" in caplog.text
     assert "Description: soul description" in svc.prompts[0]
 
 
@@ -2197,7 +2194,7 @@ def test_write_consolidation_outputs_subtracts_gathered_accumulators() -> None:
 
 
 @pytest.mark.parametrize("unknown_removal", [None, "old goals", "return goals"])
-def test_write_consolidation_outputs_uses_life_goals_table(unknown_removal) -> None:
+def test_write_consolidation_outputs_uses_life_goals_table(unknown_removal, caplog) -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp_dir = Path(td)
         db_path = tmp_dir / "soul.db"
@@ -2226,26 +2223,12 @@ def test_write_consolidation_outputs_uses_life_goals_table(unknown_removal) -> N
             updates={"pending_segment_ids": ["ep:1"], "intentions_active": []},
         )
 
-        if unknown_removal:
-            with sqlite_connect(db_path) as con:
-                before = list(con.iterdump())
-            with pytest.raises(ValueError, match="Life-goal removal does not match an active or removed goal"):
-                write_consolidation_outputs(
-                    _make_consolidation_deps(db_path, tmp_dir), _make_svc_stub(db_path),
-                    inputs={"db_path": db_path},
-                    llm_results=_base_llm_results(
-                        life_goal_remove=["old goal", unknown_removal], life_goal_add=["new goal"],
-                    ),
-                    conversation_id="conv-life-goals", soul_id="SoulLG", user_id="UserLG",
-                )
-            with sqlite_connect(db_path) as con:
-                assert list(con.iterdump()) == before
-
         write_consolidation_outputs(
             _make_consolidation_deps(db_path, tmp_dir), _make_svc_stub(db_path),
             inputs={"db_path": db_path},
             llm_results=_base_llm_results(
-                life_goal_remove=["old goal"], life_goal_add=["new goal", "return goal"],
+                life_goal_remove=["old goal"] + ([unknown_removal] if unknown_removal else []),
+                life_goal_add=["new goal", "return goal"],
             ),
             conversation_id="conv-life-goals", soul_id="SoulLG", user_id="UserLG",
         )
@@ -2253,7 +2236,7 @@ def test_write_consolidation_outputs_uses_life_goals_table(unknown_removal) -> N
         check_con = sqlite_connect(db_path)
         try:
             rows = check_con.execute(
-                "SELECT description, status FROM life_goals WHERE soul_id = ? AND user_id = ? ORDER BY description",
+                "SELECT description, status, id FROM life_goals WHERE soul_id = ? AND user_id = ? ORDER BY description",
                 ("SoulLG", "UserLG"),
             ).fetchall()
         finally:
@@ -2264,6 +2247,11 @@ def test_write_consolidation_outputs_uses_life_goals_table(unknown_removal) -> N
             ("old goal", "removed"),
             ("return goal", "active"),
         ]
+        ids = {row[0]: row[2] for row in rows}
+        assert ids["old goal"] == "goal-old"
+        assert ids["return goal"] == "goal-return"
+        if unknown_removal:
+            assert f"skipping unmatched life-goal removal {unknown_removal!r}" in caplog.text
 
 
 def test_consolidation_rejects_a_concurrent_narrative_edit() -> None:

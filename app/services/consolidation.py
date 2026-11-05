@@ -1142,7 +1142,8 @@ async def run_consolidation_llm(
     known_goals = set(inputs["active_life_goals"]) | set(inputs["removed_life_goals"])
     for text in identity["life_goal_remove"]:
         if text not in known_goals:
-            raise ValueError(f"Life-goal removal does not match an active or removed goal: {text}")
+            log.warning("consolidation: skipping unmatched life-goal removal %r", text)
+    identity["life_goal_remove"] = [text for text in identity["life_goal_remove"] if text in known_goals]
 
     weekly = None
     if not inputs.get("historical"):
@@ -1318,7 +1319,7 @@ ORDER BY updated_at ASC, id ASC
                     goals_to_delete.append(removed_ids[text])
                     removed_ids.pop(text, None)
                 else:
-                    raise ValueError(f"Life-goal removal does not match an active or removed goal: {text}")
+                    log.warning("consolidation: skipping unmatched life-goal removal %r", text)
 
             active_goal_count = len(active_ids)
             for desc in llm_results["life_goal_add"]:
