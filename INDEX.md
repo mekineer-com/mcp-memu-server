@@ -67,7 +67,7 @@ mcp-memu-server/
 | `/imports/continuation` | POST | Change the running import task's continuation choice; the current batch finishes. No restart resumption or second busy registry. |
 | `/imports/status` | GET | Scoped imported-chat checkpoint, error, matching task activity/continuation and its progress; `followup_error` exposes failed memory work after historical completion. Unrelated Soul work is not import activity. |
 | `/memorize/progress` | GET | Live memorize batch progress |
-| `/memorize/cancel` | POST | Cancel the running memorize batch |
+| `/memorize/cancel` | POST | Request Cancel before ordinary extraction, or after the current historical import batch finishes; never interrupts a provider call |
 | `/retrieve` | POST | Query memories. Optional `as_of` for temporal triple filtering. Mental Health uses the Soul's saved preference, with explicit execution opt-out. |
 | `/souls/{soul_id}/settings` | GET, PATCH | Sparse per-Soul JSON preferences (currently only strict Boolean `mental_health_addon`); PATCH merges atomically, `initialize_only=true` fills missing keys only. Never creates a Soul DB; settings survive Rebuild and are outside Undo. |
 | `/graph` | GET | Recent memory graph (items + edges) for graph clients |

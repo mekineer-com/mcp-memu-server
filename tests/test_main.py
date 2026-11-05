@@ -3787,14 +3787,22 @@ def test_retry_anchor_uses_one_policy_for_cursor_and_filing(tmp_path, monkeypatc
                 for index in range(1, 4) if index > kwargs["since_cursor"]]
 
     monkeypatch.setattr(main, "_load_tail_for_source_conversation", source)
+    built = []
+    builder = main._build_cross_conversation_payload
+    def build(*args, **kwargs):
+        payload = builder(*args, **kwargs)
+        built.append(payload)
+        return payload
+    monkeypatch.setattr(main, "_build_cross_conversation_payload", build)
     failure = {"targets": {}, "filing_policy": {} if captured is None else {cid: captured}}
     result = main._saved_memorize_payload(cid, **scope, failure=failure)
     if expected is None:
         assert result is None and seen == []
     else:
         assert seen == [0 if expected else 2]
-        assert [row["source_conversation_index"] for row in result["conversation"]] == ([1, 2, 3] if expected else [3])
-        assert all(row["memorize_chat"] is expected for row in result["conversation"])
+        assert (result is None) is (not expected)
+        assert [row["source_conversation_index"] for row in built[0]["conversation"]] == ([1, 2, 3] if expected else [3])
+        assert all(row["memorize_chat"] is expected for row in built[0]["conversation"])
 
 
 def test_build_cross_conversation_payload_preserves_background_cursor_semantics(
@@ -5700,7 +5708,7 @@ async def test_retire_st_source_preserves_work_and_refuses_late_publication(monk
     rows = [{"role": "user", "content": "Accepted fictional text", "source_conversation_index": 0,
              "source_conversation_id": cid, "memorize_chat": True}]
     conversation_sources.persist_sillytavern_history_snapshot(**source, history=rows, source_message_count=1)
-    main._write_conversation_state(cid, **scope, updates={"memorize_chat": False, "digest_cursor": 0,
+    main._write_conversation_state(cid, **scope, updates={"memorize_chat": False, "digest_cursor": -1,
         "last_memorize_at": datetime.now(UTC).isoformat(), "pending_segment_ids": [cid + ":0-0"],
         "rolling_summary": "Old supporting prose", "rolling_summary_cursor_id": 0,
         "rolling_summary_cursor_source_message_id": "old-id", "rolling_summary_cursor_ts": 100})

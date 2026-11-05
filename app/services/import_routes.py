@@ -214,6 +214,8 @@ async def run_import_batch(runtime: Any, *, scoped: dict, chat: dict, retry: boo
             )
             for task in tasks.tasks:
                 if not await task.func(*task.args, **task.kwargs):
+                    if runtime._MEMORIZE_PROGRESS.get(marker, {}).get("last_result") == "cancelled":
+                        raise RuntimeError("Import cancelled; Retry to continue")
                     raise RuntimeError("Import extraction did not complete; Retry required")
             previous_cursor = current["memorize_cursor"]
             current = record()

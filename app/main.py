@@ -247,8 +247,10 @@ async def _run_forced_memorize_from_turn(payload: dict[str, Any]) -> bool:
         _extract_conversation_id(payload), uid, sid,
     ):
         cid = _extract_conversation_id(payload)
+        state, _, _ = _load_turn_state_and_soul_card(cid, user_id=uid, soul_id=sid)
         _write_conversation_state(cid, user_id=uid, soul_id=sid, updates={"memorize_failure": {
-            "conversation_id": cid, "paused": True, "error": "Memorize failed. Retry in launcher.",
+            "conversation_id": cid, "paused": True,
+            "error": state.get("last_background_error") or "Memorize failed. Retry in launcher.",
             "targets": payload.get("_final_cursors") or {},
             "filing_policy": _memorize_endpoint.captured_filing_policy(
                 payload.get("_final_cursors") or {}, payload.get("_background_rolling_summaries") or {},
@@ -2892,6 +2894,18 @@ def _memorize_targets_complete(user_id: str, soul_id: str, targets: dict[str, An
                     return False
                 logger.warning("Skipping WhatsApp unsaved target %s for %s: no eligible pending history", target, cid)
                 continue
+            if (_message_log.derive_source_label(cid) == "sillytavern" and expected is not None
+                    and current is not None and int(current) < int(expected)):
+                _, snapshot = _conversation_sources._read_sillytavern_snapshot(
+                    storage_dir=_get_storage_dir(_CONFIG), user_id=user_id, soul_id=soul_id,
+                    conversation_id=cid)
+                count = (snapshot or {}).get("source_message_count")
+                if type(count) is int and int(expected) >= count:
+                    remaining = _conversation_sources.load_sillytavern_tail(
+                        storage_dir=_get_storage_dir(_CONFIG), user_id=user_id, soul_id=soul_id,
+                        conversation_id=cid, since_cursor=int(current), recent_fallback_messages=0)
+                    if not remaining:
+                        continue
             if source_id:
                 expected = _resolve_web_source_checkpoint(cid, source_id)
                 current_id = row[f"{prefix}_cursor_source_message_id"]
@@ -2905,7 +2919,7 @@ def _memorize_targets_complete(user_id: str, soul_id: str, targets: dict[str, An
 
 def _check_memorize_failure_targets(uid: str, sid: str) -> None:
     failure = _paid_work_state(uid, sid).get("memorize_failure")
-    if failure and not _memorize_targets_complete(uid, sid, failure.get("targets") or {}):
+    if failure and failure.get("targets") and not _memorize_targets_complete(uid, sid, failure["targets"]):
         raise HTTPException(status_code=409, detail="Saved source has not completed failed Memorize targets; Retry is still required")
 
 
@@ -3155,7 +3169,10 @@ def _saved_memorize_payload(cid: str, user_id: str, soul_id: str, failure: dict 
         strict_sources=True,
         filing_policy=filing_policy,
     )
-    return payload
+    # Background context alone has no extraction to retry; use the existing close-out path.
+    return payload if payload and any(
+        target.get("memory_producing", True) for target in payload["_final_cursors"].values()
+    ) else None
 
 
 @app.get("/memorize/progress", operation_id="memorize_progress")

@@ -970,7 +970,7 @@ def test_import_guidance_uses_soul_period_but_selected_chat_processed_dates(tmp_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop", ["calendar", "calendar_retry", "capacity", "continuous", "cancel_extraction", "failure", "error_write", "consolidation_failure", "missing_capacity"])
+@pytest.mark.parametrize("stop", ["calendar", "calendar_retry", "capacity", "continuous", "cancel_extraction", "cancel_before_extraction", "failure", "error_write", "consolidation_failure", "missing_capacity"])
 async def test_import_batch_reuses_extraction_and_one_consolidation(tmp_path, monkeypatch, stop):
     import asyncio
     from app.services import memorize_endpoint
@@ -1063,9 +1063,29 @@ async def test_import_batch_reuses_extraction_and_one_consolidation(tmp_path, mo
         releases.append((key, success))
         await release(key, success)
     monkeypatch.setattr(main, "_finish_memorize_claim", finished)
+    if stop == "cancel_before_extraction":
+        worker = main._run_memorize_segments
+        cancelled = False
+        async def cancel_before_worker(**kwargs):
+            nonlocal cancelled
+            if not cancelled:
+                cancelled = True
+                assert (await main.memorize_cancel(scoped))["status"] == "cancel_requested"
+            return await worker(**kwargs)
+        monkeypatch.setattr(main, "_run_memorize_segments", cancel_before_worker)
     response = await _endpoint("/imports/process")(request)
     assert response.status_code == 202
     tasks = list(main._BACKGROUND_TASKS)
+    if stop == "cancel_before_extraction":
+        await asyncio.gather(*tasks)
+        assert not extracts and not consolidations
+        assert record()["error"] == "Import cancelled; Retry to continue"
+        assert record()["memorize_cursor"] == -1 and record()["pending_segment_ids"] == []
+        finish.set()
+        await _endpoint("/imports/retry")(request)
+        await asyncio.gather(*list(main._BACKGROUND_TASKS))
+        assert extracts and consolidations and record()["error"] is None
+        return
     if stop == "missing_capacity":
         recoveries = []
         async def resume(**kwargs):

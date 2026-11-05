@@ -386,6 +386,26 @@ async def test_waiting_consolidation_retry_never_lifts_pause(monkeypatch):
         lock.release()
 
 
+@pytest.mark.parametrize("count,cursor,last_index,complete", [
+    (50, 48, 49, False), (50, 49, 49, True), (50, 48, 48, True), (50, -1, None, True),
+    (0, -1, None, True), (100, 49, 99, False), (None, 49, None, False),
+])
+def test_retry_target_uses_saved_st_end_without_mutating_checkpoints(count, cursor, last_index, complete):
+    scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
+    cid = "chat:shrunk-target"
+    main._write_conversation_state(cid, **scope, updates={
+        "digest_cursor": cursor, "last_memorize_at": "2026-10-01T00:00:00Z"})
+    if count is not None:
+        main._conversation_sources.persist_sillytavern_history_snapshot(
+            storage_dir=main._get_storage_dir(main._CONFIG), **scope, conversation_id=cid,
+            history=[] if last_index is None else [{"content": "Fictional remaining row", "source_conversation_index": last_index}],
+            source_message_count=count)
+    targets = {cid: {"cursor": 99, "memory_producing": True}}
+    assert main._memorize_targets_complete(*scope.values(), targets) is complete
+    assert targets[cid]["cursor"] == 99
+    assert main._load_turn_state_and_soul_card(cid, **scope)[0]["digest_cursor"] == cursor
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("growing_retry", [False, True])
 async def test_cross_checkpoint_failure_retains_published_history_and_retry_uses_remaining_source(monkeypatch, growing_retry):
@@ -395,7 +415,7 @@ async def test_cross_checkpoint_failure_retains_published_history_and_retry_uses
         main._write_conversation_state(cid, user_id=uid, soul_id=sid, updates={"memorize_chat": True})
         main._conversation_sources.persist_sillytavern_history_snapshot(
             storage_dir=main._get_storage_dir(main._CONFIG), user_id=uid, soul_id=sid,
-            conversation_id=cid, history=history,
+            conversation_id=cid, history=history, source_message_count=len(history),
         )
     payload = main._build_cross_conversation_payload(first, uid, sid, {}, history, -1)
     real_write = main._write_conversation_state
@@ -432,17 +452,17 @@ async def test_cross_checkpoint_failure_retains_published_history_and_retry_uses
     monkeypatch.setattr(main._cross_history, "_load_tail_for_source_conversation", reader)
     main._conversation_sources.persist_sillytavern_history_snapshot(
         storage_dir=main._get_storage_dir(main._CONFIG), user_id=uid, soul_id=sid,
-        conversation_id=second, history=history[:1],
+        conversation_id=second, history=history[:1], source_message_count=1,
     )
     tasks = BackgroundTasks()
     await main.retry_memorize(uid, sid, tasks)
-    with pytest.raises(RuntimeError, match="unfinished source checkpoints"):
-        await tasks()
-    assert main._paid_work_state(uid, sid)["memorize_failure"]["targets"][second]["cursor"] == 1
+    await tasks()
+    assert main._paid_work_state(uid, sid)["memorize_failure"] is None
     main._conversation_sources.persist_sillytavern_history_snapshot(
         storage_dir=main._get_storage_dir(main._CONFIG), user_id=uid, soul_id=sid,
         conversation_id=second, history=history + ([{"role": "user", "content": "New retry work", "ts_ms": 3}]
                                                 if growing_retry else []),
+        source_message_count=len(history) + int(growing_retry),
     )
     third = "chat:audit-new"
     main._write_conversation_state(third, user_id=uid, soul_id=sid, updates={"memorize_chat": True})
@@ -456,8 +476,9 @@ async def test_cross_checkpoint_failure_retains_published_history_and_retry_uses
         return real_write(cid, **kwargs)
     monkeypatch.setattr(main, "_write_conversation_state", fail_later_checkpoint)
     tasks = BackgroundTasks()
-    await main.retry_memorize(uid, sid, tasks)
-    await tasks()
+    await main.memorize(main._saved_memorize_payload(first, uid, sid), tasks, True)
+    with pytest.raises(RuntimeError, match="Later checkpoint failed"):
+        await tasks()
     assert "Later checkpoint failed" in main._paid_work_state(uid, sid)["memorize_failure"]["error"]
     assert main._paid_work_state(uid, sid)["memorize_failure"]["targets"][second]["cursor"] == (2 if growing_retry else 1)
     state, _, _ = main._load_turn_state_and_soul_card(first, user_id=uid, soul_id=sid)
@@ -603,6 +624,63 @@ async def test_automatic_admission_reaches_real_endpoint_once(monkeypatch, cance
     finally:
         main._FORCED_MEMORIZE_INFLIGHT.pop(marker, None)
         main._MEMORIZE_CANCEL.discard(marker)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,reason", [("wrapped", "Fictional directory is not writable"),
+                                         ("http", "Fictional source unavailable"), ("timeout", "TimeoutError")])
+async def test_preworker_failure_preserves_actionable_reason(monkeypatch, kind, reason):
+    scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
+    cid = "chat:preworker-error"
+    main._write_conversation_state(cid, **scope, updates={})
+    async def fail(*_args, **_kwargs):
+        if kind == "wrapped":
+            try:
+                raise PermissionError(reason)
+            except PermissionError as exc:
+                raise HTTPException(500, "Internal Server Error. Check server logs.") from exc
+        if kind == "http":
+            raise HTTPException(409, reason)
+        raise TimeoutError()
+    monkeypatch.setattr(main, "_memorize_admitted", fail)
+    assert not await main._run_forced_memorize_from_turn({"user": scope, "conversation_id": cid})
+    assert reason in main._paid_work_state(**scope)["memorize_failure"]["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting", [False, True])
+@pytest.mark.parametrize("primary_pending", [False, True])
+async def test_empty_target_retry_drains_primary_or_closes_out_background_only(monkeypatch, waiting, primary_pending):
+    scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
+    cid, background = "chat:empty-target", "chat:background-only"
+    history = [{"role": "user", "content": "Fictional saved input", "ts_ms": int(datetime.now(UTC).timestamp() * 1000)}]
+    for source, producing in ((cid, True), (background, False)):
+        main._write_conversation_state(source, **scope, updates={"memorize_chat": producing})
+        main._conversation_sources.persist_sillytavern_history_snapshot(
+            storage_dir=main._get_storage_dir(main._CONFIG), **scope, conversation_id=source,
+            history=history if source == background or primary_pending else [],
+        )
+    main._write_conversation_state(cid, **scope, updates={"memorize_failure": {
+        "conversation_id": cid, "paused": True, "error": "Source was unavailable", "targets": {},
+    }})
+    calls = []
+    class Service(SavedBatchService):
+        async def extract(self, **kwargs):
+            calls.append(kwargs)
+            return [{} for _ in kwargs["segments"]]
+    monkeypatch.setattr(main, "_get_service_from_payload", lambda *_a, **_kw: Service())
+    monkeypatch.setattr(main, "_run_consolidation_pipeline_once", AsyncMock(
+        return_value={"status": "skipped", "reason": "not_due"}))
+    main._check_memorize_failure_targets(scope["user_id"], scope["soul_id"])
+    if waiting:
+        await main._import_routes.run_waiting_memorize(main, scoped=scope, retry=True)
+    else:
+        tasks = BackgroundTasks()
+        await main.retry_memorize(**scope, background_tasks=tasks)
+        await tasks()
+    assert len(calls) == int(primary_pending)
+    assert main._paid_work_state(**scope)["memorize_failure"] is None
+    assert main._load_turn_state_and_soul_card(background, **scope)[0]["pending_segment_ids"] == []
 
 
 @pytest.mark.asyncio
@@ -1101,6 +1179,7 @@ async def test_retry_stays_paused_and_duplicate_is_refused(monkeypatch):
     main._write_conversation_state(cid, user_id=uid, soul_id=sid, updates={"memorize_failure": failure})
     monkeypatch.setattr(main, "_safe_payload", lambda payload: payload)
     payload = {"user": {"user_id": uid, "soul_id": sid, "conversation_id": cid}, "conversation_id": cid,
+               "_final_cursors": {cid: {"cursor": 1, "memory_producing": True}},
                "conversation": [{"role": "user", "content": "First"}, {"role": "assistant", "content": "Second"}]}
     monkeypatch.setattr(main._cross_history, "_load_tail_for_source_conversation", lambda **_kwargs: payload["conversation"])
     monkeypatch.setattr(main, "_build_cross_conversation_payload", lambda *_args, **_kwargs: payload)
@@ -1698,6 +1777,7 @@ async def test_joined_background_worker_retry_and_resource_reflection(monkeypatc
                 admission.setattr(main, "_memorize_admitted", rejected)
                 assert not await main._run_forced_memorize_from_turn({**safe, "user": scope, "conversation_id": cid})
                 rejected.assert_awaited_once()
+            assert "Injected admission failure before worker" in main._paid_work_state(**scope)["memorize_failure"]["error"]
             assert calls == []
             change_flags()
         else:

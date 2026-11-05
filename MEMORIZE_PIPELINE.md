@@ -162,6 +162,9 @@ Soul-wide payload. Manual saved-ST processing also assembles cross-conversation
 tails. `_prepare_frozen_memorize` subtracts fresh completed checkpoints without
 refreshing captured rows; automatic coalescing retains a captured waiting payload.
 ST cursor ceilings account for a saved chat shrinking during accepted work.
+Retry accepts an ST target beyond the current saved end once no processable rows
+remain: deliberately deleted rows are accepted loss. Checkpoints are not advanced
+to cover missing rows; restored rows above the cursor remain eligible later.
 Before automatic free-slot admission, `_schedule_auto_memorize` removes explicitly
 retired ST sources from captured rows, checkpoints, rolling summaries and ceilings.
 Surviving sources retain their captured data and bounds. A deleted trigger keeps
@@ -480,6 +483,9 @@ ID or SUCCESS is not the engine's evidence/checkpoint store or a per-chat receip
 | Ordinary consolidation | Pending Resources/IDs plus Soul `last_consolidation_error` / error time. `main.retry_consolidation` runs forced consolidation; committed dossier revisions remain. Pending IDs are consumed by final publication, not cleared on failure. |
 | Historical import | `import_state` owns historical cursor, pending IDs, segment phases, stage/error and `ordinary_waiting`. `import_routes.run_import_batch` / `run_import` and `/imports/retry` recover historical work; completed history hands waiting ordinary work to `run_waiting_memorize`. Ordinary Retry refuses unfinished import history. |
 | Independent background rollup | Conversation rolling summary/cursor plus `last_background_error`; `_run_background_rollup_for_conversation` owns conditional writes. Do not treat this as a committed primary segment or invent a separate segment-recovery ledger for it. |
+
+An empty failure target set still rebuilds saved input; a background-only payload
+takes the normal consolidation handoff instead of attempting extraction.
 
 `state.write_conversation_state` supports caller-owned connections;
 `state.patch_memorize_failure` preserves fresh phases/targets and refuses clearing

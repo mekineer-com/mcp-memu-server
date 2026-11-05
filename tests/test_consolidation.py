@@ -344,7 +344,8 @@ async def test_consolidation_preflight_reserves_output_ceiling() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("removal", [None, "Stay curious", "Old goal", "Unknown goal"])
-async def test_anchor_then_weekly_stages_prepare_writes_only_after_both_validate(removal) -> None:
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_anchor_then_weekly_stages_prepare_writes_only_after_both_validate(removal, duplicate) -> None:
     svc = _DossierContextService()
     inputs = _inputs()
     inputs["removed_life_goals"] = ["Old goal"]
@@ -354,19 +355,21 @@ async def test_anchor_then_weekly_stages_prepare_writes_only_after_both_validate
         raw = await original_chat(prompt, **kwargs)
         if removal and kwargs["step"] == "anchors":
             return raw.replace('<life_goals action="keep"><add></add><remove></remove></life_goals>',
-                               f'<life_goals action="update"><remove>{removal}</remove></life_goals>')
+                               '<life_goals action="update">'
+                               + f'<remove>{removal}</remove>' * (2 if duplicate else 1) + '</life_goals>')
         return raw
 
     svc.chat = chat
     await prepare_dossier_consolidation_context(
         svc, inputs=inputs, soul_id="TestSoul", user_id="TestUser"
     )
-    if removal == "Unknown goal":
+    if removal == "Unknown goal" or (removal and duplicate):
         async def no_embed(*_args, **_kwargs):
             pytest.fail("Invalid removal must fail before embedding")
 
         svc.embed = no_embed
-        with pytest.raises(ValueError, match="Life-goal removal does not match an active or removed goal"):
+        reason = "Life-goal removals must not repeat" if duplicate else "Life-goal removal does not match"
+        with pytest.raises(ValueError, match=reason):
             await run_consolidation_llm(svc, inputs=inputs, soul_id="TestSoul", user_id="TestUser")
         assert [call for call in svc.calls if call[0] == "chat"] == [("chat", "anchors")]
         assert not [call for call in svc.calls if call[0] == "prepare_anchor"]

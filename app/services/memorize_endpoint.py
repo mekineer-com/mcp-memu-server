@@ -281,6 +281,8 @@ async def run_forced_memorize_from_turn(
         return True
     except Exception as exc:
         logger.exception("forced memorize from turn failed")
+        cause = exc.__cause__ if isinstance(exc, HTTPException) and exc.__cause__ is not None else exc
+        reason = cause.detail if isinstance(cause, HTTPException) else str(cause) or type(cause).__name__
         # Surface the failure on conversation state so operator + soul can see it.
         # Log-only failures silently lose episodes; the state field gives a trail.
         state_write_error: Exception | None = None
@@ -297,7 +299,7 @@ async def run_forced_memorize_from_turn(
                         soul_id=soul_id,
                         user_id=user_id,
                         updates={
-                            "last_background_error": f"forced_memorize: {type(exc).__name__}: {str(exc)[:300]}",
+                            "last_background_error": f"forced_memorize: {type(cause).__name__}: {reason}"[:300],
                             "last_background_error_at": datetime.now(UTC).isoformat(),
                         },
                     )

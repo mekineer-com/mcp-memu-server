@@ -1251,7 +1251,7 @@ async def test_cancelled_task_retains_committed_segment(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_rewind_commit_does_not_shorten_unresolved_failure_targets(tmp_path):
+async def test_rewind_commit_accepts_deleted_source_without_advancing_cursor(tmp_path):
     cid = "chat:frozen"
     main_module._write_conversation_state(cid, user_id="TestOwner", soul_id="TestSoul", updates={
         "digest_cursor": 49, "last_memorize_at": "2026-10-01T00:00:00+00:00",
@@ -1260,19 +1260,24 @@ async def test_rewind_commit_does_not_shorten_unresolved_failure_targets(tmp_pat
     })
     rows = [{"role": "user", "content": "original captured text", "source_conversation_id": cid,
              "source_conversation_index": 99}]
+    main_module._conversation_sources.persist_sillytavern_history_snapshot(
+        storage_dir=main_module._get_storage_dir(main_module._CONFIG),
+        user_id="TestOwner", soul_id="TestSoul", conversation_id=cid,
+        history=[{"role": "user", "content": "remaining saved text", "source_conversation_index": 49}],
+        source_message_count=50,
+    )
 
     class Service(SavedBatchService):
         async def extract(self, **kwargs):
             return [{}]
 
     service = Service()
-    with pytest.raises(RuntimeError, match="unfinished source checkpoints"):
-        await _run_disposable_segment(tmp_path, service, rows,
-                                     {"_st_cursor_ceiling": {cid: {"end": 99, "ceiling": 49}}},
-                                     {cid: {"cursor": 99, "memory_producing": True}})
+    assert await _run_disposable_segment(tmp_path, service, rows,
+                                        {"_st_cursor_ceiling": {cid: {"end": 99, "ceiling": 49}}},
+                                        {cid: {"cursor": 99, "memory_producing": True}})
     saved, _, _ = main_module._load_turn_state_and_soul_card(cid, user_id="TestOwner", soul_id="TestSoul")
     assert saved["digest_cursor"] == 49
-    assert saved["memorize_failure"]["targets"][cid]["cursor"] == 99
+    assert saved["memorize_failure"] is None
     assert saved["pending_segment_ids"] == ["chat:frozen:0-0"]
     assert len(list((tmp_path / "segments").iterdir())) == 1
 

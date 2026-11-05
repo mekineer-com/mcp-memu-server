@@ -133,6 +133,8 @@ def _parse_identity_maintenance_xml(
             (life_goal_add if item.tag == "add" else life_goal_remove).append(text)
     if life_goal_action == "keep" and (life_goal_add or life_goal_remove):
         raise ValueError("Kept life_goals cannot add or remove goals")
+    if len(life_goal_remove) != len(set(life_goal_remove)):
+        raise ValueError("Life-goal removals must not repeat a goal")
 
     return {
         "narrative_self": narrative_self,
