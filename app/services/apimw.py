@@ -202,7 +202,8 @@ async def _apimw_collect_memory_items(
             item_id = str(item.id or "").strip()
             memory_type = str(item.memory_type or "memory")
             summary = str(item.summary or "").strip()
-            if not item_id or not summary or memory_type == "narrative_self":
+            if (not item_id or not summary or memory_type == "narrative_self"
+                    or (item.extra or {}).get("apimw_subconscious_insight")):
                 continue
             row = {
                 "id": item_id,

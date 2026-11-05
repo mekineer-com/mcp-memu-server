@@ -378,6 +378,14 @@ already accepted and does not promise descendant-process termination.
 
 ### Reply-Adjacent Work
 
+Scheduled wakes commit their outbound (if any) and completion in one transaction
+before later bookkeeping; a later error retains completion plus `last_error`.
+Startup resets unpublished running claims to pending. The serial scheduler claims
+one wake as it starts, not a batch it cannot yet run. Undo removes a new reply's
+matching pending wakes in the state-restoration transaction; running wakes and
+immediate continuation chains remain unchanged. Legacy wakes without `turn_id`
+are not guessed back onto a reply.
+
 APImw `_turn_launch_apimw` uses an owner/Soul/conversation in-flight marker and
 captures the database generation before task launch. Completion or failed startup
 releases only that marker; the existing Soul-wide turn cadence is unchanged.

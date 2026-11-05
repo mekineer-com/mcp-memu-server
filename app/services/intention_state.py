@@ -13,12 +13,7 @@ def _text(value: Any) -> str:
     return str(value or "").strip()
 
 
-def normalize_memory_cache(
-    value: Any,
-    *,
-    max_entries: int = MAX_MEMORY_CACHE_ENTRIES,
-    max_chars: int = MAX_MEMORY_CACHE_ENTRY_CHARS,
-) -> list[str]:
+def normalize_memory_cache(value: Any) -> list[str]:
     if not isinstance(value, list):
         return []
     out: list[str] = []
@@ -29,25 +24,17 @@ def normalize_memory_cache(
             text = _text(item)
         if not text:
             continue
-        out.append(text[:max_chars])
-    if max_entries <= 0:
-        return []
-    return out[-max_entries:]
+        out.append(text[:MAX_MEMORY_CACHE_ENTRY_CHARS])
+    return out[-MAX_MEMORY_CACHE_ENTRIES:]
 
 
-def append_memory_cache_entry(
-    cache: Any,
-    entry: Any,
-    *,
-    max_entries: int = MAX_MEMORY_CACHE_ENTRIES,
-    max_chars: int = MAX_MEMORY_CACHE_ENTRY_CHARS,
-) -> list[str]:
-    items = normalize_memory_cache(cache, max_entries=max_entries, max_chars=max_chars)
+def append_memory_cache_entry(cache: Any, entry: Any) -> list[str]:
+    items = normalize_memory_cache(cache)
     text = _text(entry)
     if not text:
         return items
-    items.append(text[:max_chars])
-    return items[-max_entries:]
+    items.append(text[:MAX_MEMORY_CACHE_ENTRY_CHARS])
+    return items[-MAX_MEMORY_CACHE_ENTRIES:]
 
 
 def restore_memory_cache_after_undo(current: Any, entry: Any) -> list[str]:

@@ -439,5 +439,4 @@ def test_invalid_scope_is_a_client_error_and_free_turn_skips_base_db(tmp_path):
         storage_status={"dsn": f"sqlite:///{base}"},
         config={"storage": {"sqlite_dir": str(tmp_path)}},
         sqlite_dir_from_cfg=lambda *_a, **_k: tmp_path,
-        logger=None,
     ) == [soul]

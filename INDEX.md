@@ -74,7 +74,7 @@ mcp-memu-server/
 | `/timeline` | GET | Entity relationship timeline |
 | `/conversation/{id}/retrieve` | POST | Retrieve + build turn prompt: enriches query with identity, categories, memory cache, intentions, and current-chat history before calling memu. |
 | `/conversation/{id}/turn` | POST | Soul turn loop: runs LLM with turn contract, may annul current intentions, persists cache, fires APImw in background on cadence, and manages continuations/attachments. SillyTavern replies are always API-backed and require `srmm` (a connection object, or `"config"` for the base connection). |
-| `/conversation/{id}/turn/undo` | POST | Undo only the snapshot matching the reply's `turn_id`; missing/stale IDs leave state intact. Then best-effort delete its uncited annulment reflections |
+| `/conversation/{id}/turn/undo` | POST | Undo the matching `turn_id` and its pending wakes atomically; remove only a unique matching thought, never revive evicted entries. Missing/stale IDs leave state intact; uncited annulment reflections get best-effort cleanup |
 | `/conversation/{id}/source` | DELETE | Retire a permanently deleted ST chat from fresh history and rolling context. Preserve filed memories, accepted work, checkpoints and pending Resources; refuse late source publication. |
 | `/integration/memu/turn` | POST | MCP single-call turn wrapper: retrieve then turn. A WhatsApp file already saved to the outbound queue returns empty inline `response` and its caption in `queued_response`; Channels must not send that caption again. |
 | `/integration/memu/sensory-search` | POST | Scoped explicit visual-memory candidate search over separate media and caption lanes |

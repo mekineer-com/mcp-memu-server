@@ -12,6 +12,7 @@ from typing import Any
 from app.services import message_log as _message_log
 from app.services.intention_state import MAX_MEMORY_CACHE_ENTRIES, _text, format_intentions_for_prompt, normalize_memory_cache
 from app.services.payload import strip_markdown_code_fence
+from memu.utils.taxonomy import format_category_summary_line
 from memu.utils.conversation import (
     _conversation_heading,
     _conversation_kind_and_key,
@@ -466,17 +467,6 @@ def render_retrieve_context(result: Any, *, now: datetime | None = None) -> str:
     if visual_candidates:
         blocks.append(visual_candidates)
     return "\n\n".join(blocks)
-
-
-def format_category_summary_line(category_name: str, category_summary: str) -> str:
-    name = _text(category_name) or "category"
-    summary = _text(category_summary)
-    if not summary:
-        return f"[{name}]"
-    if re.match(r"^#{1,6}\s", summary):
-        return summary
-    return f"[{name}] {summary}"
-
 
 
 def _render_all_categories_summary(

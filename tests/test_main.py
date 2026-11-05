@@ -620,13 +620,13 @@ async def test_annulment_memories_are_dated_historical_events(monkeypatch) -> No
 async def test_turn_undo_restores_state_before_best_effort_reflection_cleanup(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
 ) -> None:
     operations: list[str] = []
     deleted: list[tuple[list[str], dict[str, str]]] = []
     writes: list[dict[str, Any]] = []
     snapshot = {
         "turn_id": "fictional-matching-turn",
-        "memory_cache": ["before"],
         "memory_cache_entry": "turn",
         "annulled_intentions": [
             {"item": {"id": "a", "text": "Ask about sleep"}, "position": 0}
@@ -651,7 +651,7 @@ async def test_turn_undo_restores_state_before_best_effort_reflection_cleanup(
                 "intentions_active": [{"id": "newer", "text": "Newer intention"}],
             },
             None,
-            None,
+            tmp_path / "TestSoul.db",
         ),
     )
     monkeypatch.setattr(
@@ -2807,7 +2807,7 @@ async def test_shutdown_waits_for_tracked_background_tasks(monkeypatch: pytest.M
 
 
 @pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
-async def test_cross_conversation_undo_does_not_resurrect_cache(monkeypatch, order):
+async def test_cross_conversation_undo_does_not_resurrect_cache(monkeypatch, order, tmp_path):
     cache = ["p", "q", "A", "B"]
     snapshots = {
         "a": {"turn_id": "turn-a", "memory_cache": ["p", "q"], "memory_cache_entry": "A"},
@@ -2818,7 +2818,7 @@ async def test_cross_conversation_undo_does_not_resurrect_cache(monkeypatch, ord
     monkeypatch.setattr(main, "_memorize_lock_key", lambda *_args: "fictional")
     monkeypatch.setattr(main, "_load_turn_state_and_soul_card", lambda cid, **_kwargs: ({
         "undo_snapshot": snapshots[cid], "memory_cache": list(cache), "intentions_active": [],
-    }, None, None))
+    }, None, tmp_path / "TestSoul.db"))
     def save(cid, **kwargs):
         cache[:] = kwargs["updates"]["memory_cache"]
         snapshots[cid] = kwargs["updates"]["undo_snapshot"]
@@ -3345,16 +3345,21 @@ async def test_apimw_random_items_request_active_only(monkeypatch: pytest.Monkey
         def list_items(self, scope, *, include_superseded=False):
             captured["scope"] = scope
             captured["include_superseded"] = include_superseded
-            return {}
+            return {key: SimpleNamespace(id=key, summary=key, memory_type=kind, extra=extra,
+                                         happened_at=None, created_at=None)
+                    for key, kind, extra in [
+                        ("archived", "subconscious", {"apimw_subconscious_insight": True}),
+                        ("ordinary", "subconscious", {}), ("evidence", "knowledge", {}),
+                    ]}
 
     monkeypatch.setattr(main, "_apimw_retrieve_items", _fake_retrieve_items)
     svc = SimpleNamespace(database=SimpleNamespace(memory_item_repo=_Repo()))
 
-    await main._apimw_collect_memory_items(
+    result = await main._apimw_collect_memory_items(
         svc,
         payload={"user": {"user_id": "u1", "soul_id": "Echo"}},
         focus_text="recent conversation",
-        conversations_block="My WhatsApp Conversations:\n\n[dm][Marcos]\n[Marcos] hello",
+        conversations_block="My WhatsApp Conversations:\n\n[dm][Fictional Owner]\n[Fictional Owner] hello",
         history=[],
         state_row={"memory_cache": [], "intentions_active": []},
         conversation_id="cid",
@@ -3369,6 +3374,7 @@ async def test_apimw_random_items_request_active_only(monkeypatch: pytest.Monkey
         "scope": {"user_id": "u1", "soul_id": "Echo"},
         "include_superseded": False,
     }
+    assert {item["id"] for item in result} == {"ordinary", "evidence"}
 
 
 def test_run_retrieve_rejects_non_boolean_force_retrieve(monkeypatch: pytest.MonkeyPatch):
@@ -10621,8 +10627,6 @@ async def test_whatsapp_outbound_claim_and_mark(
         response_text="hello",
         metadata={"source": "test"},
     )
-    assert not main._whatsapp_outbounds._poll_marker_path(db_path, "whatsapp-outbounds").exists()
-    main._touch_poll_marker(db_path, "free-turn-followups", "future follow-up")
 
     claimed = await main.whatsapp_outbounds_claim(
         {"user_id": "TestOwner", "soul_id": "TestSoul", "claimed_by": "hermes-test", "limit": 10}
@@ -10644,7 +10648,6 @@ async def test_whatsapp_outbound_claim_and_mark(
     )
     assert [row["id"] for row in reclaimed["outbounds"]] == [out_id]
     assert reclaimed["outbounds"][0]["claimed_by"] == reclaimer
-    assert main._whatsapp_outbounds._poll_marker_path(db_path, "free-turn-followups").read_text() == "future follow-up"
     with sqlite3.connect(db_path) as con:
         before = con.execute("SELECT * FROM whatsapp_pending_outbounds WHERE id=?", (out_id,)).fetchone()
     with pytest.raises(HTTPException) as stale:
@@ -10919,7 +10922,7 @@ async def test_free_turn_chain_extracts_json_contract_after_prose(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    db_path = tmp_path / "SiriTest.db"
+    db_path = tmp_path / "TestSoul.db"
     monkeypatch.setattr(main, "_sqlite_current_path", lambda _user_id, _soul_id: db_path)
 
     class _FakeSvc(AnchorService):
@@ -11006,16 +11009,16 @@ def test_free_turn_follow_up_schedule_persists_pending_row(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    db_path = tmp_path / "SiriTest.db"
+    db_path = tmp_path / "TestSoul.db"
     monkeypatch.setattr(main, "_sqlite_current_path", lambda _user_id, _soul_id: db_path)
 
     followup_id = main._schedule_free_turn_follow_up(
         user_id="u1",
-        soul_id="Siri",
-        conversation_id="whatsapp:group:18322935409-1579788049@g.us:222685531500721@lid",
+        soul_id="TestSoul",
+        conversation_id="whatsapp:group:fictional@g.us:fictional@lid",
         continue_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
-        continue_reason="Check whether Marcos got home safely.",
-        safe_payload={"user": {"user_id": "u1", "soul_id": "Siri"}},
+        continue_reason="Check whether the fictional owner got home safely.",
+        safe_payload={"user": {"user_id": "u1", "soul_id": "TestSoul"}},
     )
 
     assert followup_id
@@ -11027,10 +11030,10 @@ def test_free_turn_follow_up_schedule_persists_pending_row(
         con.close()
     assert row is not None
     assert row["status"] == "pending"
-    assert row["conversation_id"] == "whatsapp:group:18322935409-1579788049@g.us"
+    assert row["conversation_id"] == "whatsapp:group:fictional@g.us"
     payload = json.loads(row["payload_json"])
-    assert payload["user"]["conversation_id"] == "whatsapp:group:18322935409-1579788049@g.us"
-    assert payload["follow_up_reason"] == "Check whether Marcos got home safely."
+    assert "user" not in payload
+    assert payload["follow_up_reason"] == "Check whether the fictional owner got home safely."
 
 
 @pytest.mark.parametrize("error", [OSError("Fictional source missing"), ValueError("Fictional bad source"),
@@ -11123,9 +11126,117 @@ def test_free_turn_discovery_uses_injected_paths_and_canonical_soul_exclusions(t
     assert config["storage"]["sqlite_dir"] == str(tmp_path / "unused")
 
 
-@pytest.mark.parametrize("marker", ["missing", "future"])
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["before_publish", "after_publish", "during_mark", "legacy_published"])
+async def test_scheduled_wake_restart_respects_atomic_publication(monkeypatch, interruption):
+    scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
+    path = main._sqlite_current_path(**scope)
+    monkeypatch.setattr(main._owner, "read_owner", lambda _config: scope["user_id"])
+    monkeypatch.setattr(main, "_free_turn_followup_db_paths", lambda: [path])
+    monkeypatch.setattr(main, "_FREE_TURN_FOLLOW_UP_TASK", None)
+    main._write_conversation_state("chat:restart-wake", **scope, updates={})
+    with main._sqlite_connect(path) as con:
+        main._ensure_whatsapp_outbounds_schema(con)
+    followup_id = main._schedule_free_turn_follow_up(
+        **scope, conversation_id="chat:restart-wake", continue_at=(datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
+        continue_reason="Fictional reminder", safe_payload={},
+    )
+    async def retrieve(*_args, **_kwargs):
+        return {"turn_user_prompt": "Fictional prompt", "turn_system_prompt": "Fictional system"}
+    attempts = []
+    async def turn(*_args, **_kwargs):
+        attempts.append(1)
+        if len(attempts) == 1 and interruption == "before_publish":
+            raise asyncio.CancelledError()
+        result = {"response_target": "private", "response": "Fictional wake"}
+        main._TURN_REPLY_PUBLISHER.get()(result)
+        if len(attempts) == 1 and interruption == "after_publish":
+            raise asyncio.CancelledError()
+        return result
+    original_mark = main._mark_free_turn_followup
+    def mark(*args, **kwargs):
+        original_mark(*args, **kwargs)
+        if interruption == "during_mark" and kwargs["status"] == "completed":
+            raise RuntimeError("Fictional publication write failure")
+    monkeypatch.setattr(main, "conversation_retrieve", retrieve)
+    monkeypatch.setattr(main, "conversation_turn", turn)
+    monkeypatch.setattr(main, "_mark_free_turn_followup", mark)
+    claimed = main._claim_due_free_turn_followups(path, now=datetime.now(UTC))
+    if interruption == "legacy_published":
+        main._insert_whatsapp_outbound(
+            **scope, origin_conversation_id="chat:restart-wake", target="private", response_text="Fictional old wake",
+            metadata={"followup_id": followup_id},
+        )
+    elif interruption == "during_mark":
+        await main._run_free_turn_followup(claimed[0], path)
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await main._run_free_turn_followup(claimed[0], path)
+    async def idle_scheduler():
+        await asyncio.Event().wait()
+    monkeypatch.setattr(main, "_free_turn_followup_scheduler", idle_scheduler)
+    async with main._app_lifespan(main.app):
+        with main._sqlite_connect(path) as con:
+            status = con.execute("SELECT status FROM free_turn_followups WHERE id=?", (followup_id,)).fetchone()[0]
+        assert status == {"before_publish": "pending", "after_publish": "completed", "during_mark": "failed",
+                          "legacy_published": "completed"}[interruption]
+    assert await main._run_due_free_turn_followups_once() == int(interruption == "before_publish")
+    with main._sqlite_connect(path) as con:
+        assert con.execute("SELECT COUNT(*) FROM whatsapp_pending_outbounds").fetchone()[0] == int(interruption != "during_mark")
+    assert len(attempts) == {"before_publish": 2, "after_publish": 1, "during_mark": 1, "legacy_published": 0}[interruption]
+
+
+@pytest.mark.asyncio
+async def test_scheduler_claims_only_the_wake_it_starts():
+    pending, started = ["first", "second"], []
+    def claim(_path, *, now, limit):
+        assert limit == 1
+        assert len(started) == 2 - len(pending)
+        return [{"id": pending.pop(0)}] if pending else []
+    async def run(row, _path):
+        started.append(row["id"])
+    assert await main._free_turn._run_due_free_turn_followups_once(
+        free_turn_followup_db_paths=lambda: [Path("fictional.db")],
+        claim_due_free_turn_followups=claim, run_free_turn_followup=run,
+    ) == 2
+    assert started == ["first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_undo_atomically_removes_only_matching_pending_wakes(monkeypatch):
+    scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
+    cid, turn_id = "chat:undo-wake", "fictional-turn"
+    main._write_conversation_state(cid, **scope, updates={
+        "memory_cache": ["before", "turn"],
+        "undo_snapshot": {"turn_id": turn_id, "memory_cache_entry": "turn"},
+    })
+    wakes = []
+    for chat, origin, status in [(cid, turn_id, "pending"), (cid, "other-turn", "pending"),
+                                  ("chat:other", turn_id, "pending"), (cid, turn_id, "running")]:
+        wake = main._schedule_free_turn_follow_up(
+            **scope, conversation_id=chat, continue_at=(datetime.now(UTC) + timedelta(minutes=1)).isoformat(),
+            continue_reason="Fictional reminder", safe_payload={}, turn_id=origin,
+        )
+        wakes.append(wake)
+        with main._sqlite_connect(main._sqlite_current_path(**scope)) as con:
+            con.execute("UPDATE free_turn_followups SET status=? WHERE id=?", (status, wake))
+    with monkeypatch.context() as failure:
+        def reject(_con):
+            raise RuntimeError("Fictional wake cancellation failure")
+        failure.setattr(main, "_ensure_free_turn_followups_schema", reject)
+        with pytest.raises(RuntimeError, match="wake cancellation"):
+            await main.conversation_turn_undo(cid, {"user": scope, "turn_id": turn_id})
+    assert main._load_turn_state_and_soul_card(cid, **scope)[0]["undo_snapshot"]["turn_id"] == turn_id
+    assert (await main.conversation_turn_undo(cid, {"user": scope, "turn_id": "wrong-turn"}))["status"] == "snapshot_mismatch"
+    assert (await main.conversation_turn_undo(cid, {"user": scope, "turn_id": turn_id}))["status"] == "restored"
+    with main._sqlite_connect(main._sqlite_current_path(**scope)) as con:
+        remaining = {row[0] for row in con.execute("SELECT id FROM free_turn_followups")}
+    assert remaining == set(wakes[1:])
+    assert main._load_turn_state_and_soul_card(cid, **scope)[0]["memory_cache"] == ["before"]
+
+
 @pytest.mark.parametrize("timeout", [7200, 60])
-def test_free_turn_claim_reclaims_without_marker_or_new_followup(tmp_path, monkeypatch, marker, timeout):
+def test_free_turn_claim_reclaims_without_new_followup(tmp_path, monkeypatch, timeout):
     db_path = tmp_path / "TestSoul.db"
     monkeypatch.setattr(main, "_sqlite_current_path", lambda _uid, _sid: db_path)
     now = datetime(2026, 10, 12, 12, tzinfo=UTC)
@@ -11134,23 +11245,15 @@ def test_free_turn_claim_reclaims_without_marker_or_new_followup(tmp_path, monke
         continue_at=(now + timedelta(seconds=10)).isoformat(), continue_reason="Check the task.",
         safe_payload={"user": {"user_id": "TestOwner", "soul_id": "TestSoul"}},
     )
-    marker_path = main._whatsapp_outbounds._poll_marker_path(db_path, "free-turn-followups")
-    if marker == "missing":
-        marker_path.unlink()
-    else:
-        main._touch_poll_marker(db_path, "free-turn-followups", str((now + timedelta(days=1)).timestamp()))
     assert main._claim_due_free_turn_followups(db_path, now=now, claim_timeout_seconds=timeout) == []
     now += timedelta(seconds=10)
     claimed = main._claim_due_free_turn_followups(db_path, now=now, claim_timeout_seconds=timeout)
     assert [row["id"] for row in claimed] == [followup_id]
     assert claimed[0]["status"] == "running"
-    if marker == "future":
-        main._touch_poll_marker(db_path, "free-turn-followups", str((now + timedelta(days=1)).timestamp()))
     for elapsed in (1, timeout):
         assert main._claim_due_free_turn_followups(
             db_path, now=now + timedelta(seconds=elapsed), claim_timeout_seconds=timeout,
         ) == []
-    assert not marker_path.exists()
     reclaimed = main._claim_due_free_turn_followups(
         db_path, now=now + timedelta(seconds=timeout + 1), claim_timeout_seconds=timeout,
     )
@@ -11185,7 +11288,6 @@ def test_free_turn_empty_claim_does_not_create_wal_sidecars(tmp_path: Path, monk
     for suffix in ("-wal", "-shm"):
         (tmp_path / f"TestSoul.db{suffix}").unlink(missing_ok=True)
 
-    main._touch_poll_marker(db_path, "free-turn-followups")
     checked_tables = []
     has_rows = main._sqlite_has_rows_quietly
 
@@ -11199,7 +11301,6 @@ def test_free_turn_empty_claim_does_not_create_wal_sidecars(tmp_path: Path, monk
 
     assert claimed == []
     assert checked_tables == ["free_turn_followups"]
-    assert not main._whatsapp_outbounds._poll_marker_path(db_path, "free-turn-followups").exists()
     assert not (tmp_path / "TestSoul.db-wal").exists()
     assert not (tmp_path / "TestSoul.db-shm").exists()
 
@@ -11438,7 +11539,7 @@ async def test_due_free_turn_follow_up_from_sillytavern_queues_private_whatsapp(
     finally:
         con.close()
 
-    assert followup["status"] == ("failed" if failure else "completed")
+    assert followup["status"] == "completed"
     if failure:
         assert "504" in followup["last_error"] if failure == "embedding" else "500" in followup["last_error"]
     assert json.loads(followup["payload_json"]) == stored

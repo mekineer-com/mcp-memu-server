@@ -9,6 +9,7 @@ import sqlite3
 import uuid
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta, tzinfo
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -304,7 +305,6 @@ CREATE TABLE IF NOT EXISTS free_turn_followups (
         "CREATE INDEX IF NOT EXISTS idx_free_turn_followups_due "
         "ON free_turn_followups(status, due_at)"
     )
-    con.commit()
 
 
 def _free_turn_followup_row(row: sqlite3.Row, *, json_from_db: Callable[[Any], Any]) -> dict[str, Any]:
@@ -353,7 +353,6 @@ def _parse_free_turn_follow_up_at(raw: str, *, server_timezone: Callable[[], tzi
 def _free_turn_followup_payload(safe: dict[str, Any]) -> dict[str, Any]:
     kept: dict[str, Any] = {}
     for key in (
-        "user",
         "user_name",
         "chat_name",
         "chat_type",
@@ -378,8 +377,8 @@ def _schedule_free_turn_follow_up(
     sqlite_ensure_nonempty: Callable[[Path], None],
     sqlite_connect: Callable[[Path], sqlite3.Connection],
     json_to_db: Callable[[Any], str],
-    touch_poll_marker: Callable[[Path, str, str], None],
     logger: Any,
+    turn_id: str | None = None,
 ) -> str | None:
     conversation_id = canonical_conversation_id(conversation_id)
     reason = str(continue_reason or "").strip()
@@ -398,9 +397,8 @@ def _schedule_free_turn_follow_up(
     now_iso = datetime.now(UTC).isoformat()
     followup_id = f"wafup_{uuid.uuid4().hex}"
     payload = _free_turn_followup_payload(safe_payload)
-    user_payload = payload.get("user")
-    if isinstance(user_payload, dict):
-        user_payload["conversation_id"] = conversation_id
+    if turn_id:
+        payload["turn_id"] = turn_id
     payload["follow_up_reason"] = reason
     con = sqlite_connect(db_path)
     try:
@@ -428,7 +426,6 @@ INSERT INTO free_turn_followups (
         con.commit()
     finally:
         con.close()
-    touch_poll_marker(db_path, "free-turn-followups", str(due_at.timestamp()))
     logger.info("free_turn: scheduled follow_up %s due_at=%s", followup_id, due_at.isoformat())
     return followup_id
 
@@ -438,7 +435,6 @@ def _free_turn_followup_db_paths(
     storage_status: Mapping[str, Any],
     config: Mapping[str, Any],
     sqlite_dir_from_cfg: Callable[..., Path],
-    logger: Any,
 ) -> list[Path]:
     base_dsn = str(storage_status.get("dsn") or "")
     sqlite_dir = sqlite_dir_from_cfg(config, fallback_dsn=base_dsn)
@@ -455,9 +451,7 @@ def _claim_due_free_turn_followups(
     now: datetime,
     json_from_db: Callable[[Any], Any],
     sqlite_connect: Callable[..., sqlite3.Connection],
-    poll_marker_due: Callable[..., bool],
     sqlite_has_rows_quietly: Callable[..., bool],
-    remove_poll_marker: Callable[[Path, str], None],
     limit: int = 5,
     claim_timeout_seconds: int = 7200,
 ) -> list[dict[str, Any]]:
@@ -470,7 +464,6 @@ def _claim_due_free_turn_followups(
         where_sql="(status = 'pending' AND due_at <= ?) OR (status = 'running' AND claimed_at < ?)",
         params=(now_iso, stale_before),
     ):
-        remove_poll_marker(db_path, "free-turn-followups")
         return []
     con = sqlite_connect(db_path, mode="rw")
     try:
@@ -513,9 +506,31 @@ WHERE id = ?
         con.commit()
     finally:
         con.close()
-    if not claimed:
-        remove_poll_marker(db_path, "free-turn-followups")
     return claimed
+
+
+def _reset_interrupted_free_turn_followups(
+    db_path: Path, *, sqlite_connect: Callable[..., sqlite3.Connection],
+    sqlite_has_rows_quietly: Callable[..., bool],
+) -> None:
+    if not sqlite_has_rows_quietly(db_path, table="free_turn_followups", where_sql="status = 'running'", params=()):
+        return
+    con = sqlite_connect(db_path, mode="rw")
+    try:
+        now = datetime.now(UTC).isoformat()
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='whatsapp_pending_outbounds'").fetchone():
+            con.execute(
+                "UPDATE free_turn_followups SET status = 'completed', completed_at = ?, updated_at = ? "
+                "WHERE status = 'running' AND EXISTS (SELECT 1 FROM whatsapp_pending_outbounds AS outbound "
+                "WHERE outbound.user_id = free_turn_followups.user_id AND outbound.soul_id = free_turn_followups.soul_id "
+                "AND json_extract(outbound.metadata_json, '$.followup_id') = free_turn_followups.id)",
+                (now, now),
+            )
+        con.execute("UPDATE free_turn_followups SET status = 'pending', claimed_at = NULL, updated_at = ? "
+                    "WHERE status = 'running'", (now,))
+        con.commit()
+    finally:
+        con.close()
 
 
 def _mark_free_turn_followup(
@@ -525,6 +540,7 @@ def _mark_free_turn_followup(
     status: str,
     sqlite_connect: Callable[[Path], sqlite3.Connection],
     error: str | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> None:
     final_status = str(status or "").strip().lower()
     if final_status not in {"completed", "failed"}:
@@ -532,13 +548,15 @@ def _mark_free_turn_followup(
     now_iso = datetime.now(UTC).isoformat()
     completed_at = now_iso if final_status == "completed" else None
     failed_at = now_iso if final_status == "failed" else None
-    con = sqlite_connect(db_path)
+    con = connection if connection is not None else sqlite_connect(db_path)
     try:
         con.execute(
             """
 UPDATE free_turn_followups
-SET status = ?, updated_at = ?, completed_at = ?, failed_at = ?, last_error = ?
-WHERE id = ? AND status = 'running'
+SET status = CASE WHEN status = 'completed' THEN status ELSE ? END,
+    updated_at = ?, completed_at = COALESCE(completed_at, ?),
+    failed_at = CASE WHEN status = 'completed' THEN NULL ELSE ? END, last_error = ?
+WHERE id = ? AND status IN ('running', 'completed')
 """,
             (
                 final_status,
@@ -549,9 +567,11 @@ WHERE id = ? AND status = 'running'
                 followup_id,
             ),
         )
-        con.commit()
+        if connection is None:
+            con.commit()
     finally:
-        con.close()
+        if connection is None:
+            con.close()
 
 
 async def _run_free_turn_followup(
@@ -568,6 +588,7 @@ async def _run_free_turn_followup(
     clear_inflight: Callable[[set[str], str], None],
     require_owner: Callable[[str], str],
     logger: Any,
+    sqlite_connect: Callable[..., sqlite3.Connection],
 ) -> None:
     followup_id = str(row.get("id") or "").strip()
     marker = f"followup::{followup_id}"
@@ -619,18 +640,24 @@ async def _run_free_turn_followup(
             "trace_id": trace_id,
         }
         def publish_reply(contract: dict[str, Any]) -> None:
-            _queue_free_turn_reply(
-                contract, user_id=user_id, soul_id=soul_id, conversation_id=conversation_id,
-                insert_whatsapp_outbound=insert_whatsapp_outbound,
-                metadata={
-                    "source": "free_turn_follow_up",
-                    "followup_id": followup_id,
-                    "requested_target": str(contract.get("response_target") or "").strip().lower(),
-                },
-            )
+            con = sqlite_connect(db_path, mode="rw")
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                _queue_free_turn_reply(
+                    contract, user_id=user_id, soul_id=soul_id, conversation_id=conversation_id,
+                    insert_whatsapp_outbound=partial(insert_whatsapp_outbound, connection=con),
+                    metadata={
+                        "source": "free_turn_follow_up",
+                        "followup_id": followup_id,
+                        "requested_target": str(contract.get("response_target") or "").strip().lower(),
+                    },
+                )
+                mark_free_turn_followup(db_path, followup_id, status="completed", connection=con)
+                con.commit()
+            finally:
+                con.close()
 
         await conversation_turn(conversation_id, turn_payload, publish_reply=publish_reply)
-        mark_free_turn_followup(db_path, followup_id, status="completed")
     except Exception as exc:
         logger.exception("free_turn: follow_up failed id=%s", followup_id)
         mark_free_turn_followup(db_path, followup_id, status="failed", error=f"{type(exc).__name__}: {exc}")
@@ -646,7 +673,11 @@ async def _run_due_free_turn_followups_once(
 ) -> int:
     count = 0
     for db_path in free_turn_followup_db_paths():
-        for row in claim_due_free_turn_followups(db_path, now=datetime.now(UTC)):
+        for _ in range(5):
+            rows = claim_due_free_turn_followups(db_path, now=datetime.now(UTC), limit=1)
+            if not rows:
+                break
+            row = rows[0]
             count += 1
             await run_free_turn_followup(row, db_path)
     return count

@@ -177,6 +177,7 @@ def test_deferred_followup_rejects_wrong_owner_before_turn(tmp_path) -> None:
             clear_inflight=lambda _pool, _marker: None,
             require_owner=lambda _user_id: (_ for _ in ()).throw(owner.OwnerMismatchError("wrong")),
             logger=type("Logger", (), {"exception": lambda *_args, **_kwargs: None})(),
+            sqlite_connect=lambda *_args, **_kwargs: pytest.fail("Wrong owner must not open storage"),
         )
     )
 

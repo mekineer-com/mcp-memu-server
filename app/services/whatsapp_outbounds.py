@@ -48,7 +48,6 @@ CREATE TABLE IF NOT EXISTS whatsapp_pending_outbounds (
         "CREATE INDEX IF NOT EXISTS idx_whatsapp_pending_outbounds_claim "
         "ON whatsapp_pending_outbounds(status, created_at)"
     )
-    con.commit()
 
 
 def _whatsapp_outbound_row(row: sqlite3.Row) -> dict[str, Any]:
@@ -100,33 +99,6 @@ def _sqlite_has_rows_quietly(
         con.close()
 
 
-def _poll_marker_path(db_path: Path, name: str) -> Path:
-    return db_path.parent / ".poll-markers" / f"{db_path.name}.{name}"
-
-
-def _touch_poll_marker(db_path: Path, name: str, value: str = "") -> None:
-    marker = _poll_marker_path(db_path, name)
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text(value, encoding="utf-8")
-
-
-def _remove_poll_marker(db_path: Path, name: str) -> None:
-    _poll_marker_path(db_path, name).unlink(missing_ok=True)
-
-
-def _poll_marker_due(db_path: Path, name: str, *, now: datetime) -> bool:
-    marker = _poll_marker_path(db_path, name)
-    if not marker.exists():
-        return False
-    raw = marker.read_text(encoding="utf-8").strip()
-    if not raw:
-        return True
-    try:
-        return float(raw) <= now.timestamp()
-    except ValueError:
-        return True
-
-
 def _insert_whatsapp_outbound(
     *,
     user_id: str,
@@ -137,6 +109,7 @@ def _insert_whatsapp_outbound(
     sqlite_current_path: Callable[[str | None, str | None], Path | None],
     media_path: str | None = None,
     metadata: Mapping[str, Any] | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> str:
     uid = str(user_id or "").strip()
     sid = str(soul_id or "").strip()
@@ -157,7 +130,7 @@ def _insert_whatsapp_outbound(
     out_id = f"waout_{uuid.uuid4().hex}"
     now_iso = datetime.now(UTC).isoformat()
     target_conversation_id = cid if target_clean == "respond" else None
-    con = sqlite_connect(db_path, mode="rw")
+    con = connection if connection is not None else sqlite_connect(db_path, mode="rw")
     try:
         con.row_factory = sqlite3.Row
         _ensure_whatsapp_outbounds_schema(con)
@@ -182,9 +155,11 @@ INSERT INTO whatsapp_pending_outbounds (
                 mpath,
             ),
         )
-        con.commit()
+        if connection is None:
+            con.commit()
     finally:
-        con.close()
+        if connection is None:
+            con.close()
     return out_id
 
 

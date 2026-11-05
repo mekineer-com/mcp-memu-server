@@ -160,6 +160,9 @@ _TURN_REPLY_PUBLISHER: ContextVar[Callable[[dict[str, Any]], None] | None] = Con
 async def _app_lifespan(_app: FastAPI):
     global _FREE_TURN_FOLLOW_UP_TASK
     if _FREE_TURN_FOLLOW_UP_TASK is None or _FREE_TURN_FOLLOW_UP_TASK.done():
+        for db_path in _free_turn_followup_db_paths():
+            _free_turn._reset_interrupted_free_turn_followups(
+                db_path, sqlite_connect=_sqlite_connect, sqlite_has_rows_quietly=_sqlite_has_rows_quietly)
         _FREE_TURN_FOLLOW_UP_TASK = asyncio.create_task(_free_turn_followup_scheduler())
     try:
         yield
@@ -1270,18 +1273,6 @@ def _sqlite_has_rows_quietly(
     )
 
 
-def _touch_poll_marker(db_path: Path, name: str, value: str = "") -> None:
-    _whatsapp_outbounds._touch_poll_marker(db_path, name, value)
-
-
-def _remove_poll_marker(db_path: Path, name: str) -> None:
-    _whatsapp_outbounds._remove_poll_marker(db_path, name)
-
-
-def _poll_marker_due(db_path: Path, name: str, *, now: datetime) -> bool:
-    return _whatsapp_outbounds._poll_marker_due(db_path, name, now=now)
-
-
 def _insert_whatsapp_outbound(
     *,
     user_id: str,
@@ -1291,6 +1282,7 @@ def _insert_whatsapp_outbound(
     response_text: str,
     media_path: str | None = None,
     metadata: Mapping[str, Any] | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> str:
     return _whatsapp_outbounds._insert_whatsapp_outbound(
         user_id=user_id,
@@ -1300,6 +1292,7 @@ def _insert_whatsapp_outbound(
         response_text=response_text,
         media_path=media_path,
         metadata=metadata,
+        connection=connection,
         sqlite_current_path=_sqlite_current_path,
     )
 
@@ -1423,6 +1416,7 @@ def _schedule_free_turn_follow_up(
     continue_at: str,
     continue_reason: str,
     safe_payload: dict[str, Any],
+    turn_id: str | None = None,
 ) -> str | None:
     return _free_turn._schedule_free_turn_follow_up(
         user_id=user_id,
@@ -1431,12 +1425,12 @@ def _schedule_free_turn_follow_up(
         continue_at=continue_at,
         continue_reason=continue_reason,
         safe_payload=safe_payload,
+        turn_id=turn_id,
         parse_free_turn_follow_up_at=_parse_free_turn_follow_up_at,
         sqlite_current_path=_sqlite_current_path,
         sqlite_ensure_nonempty=_sqlite_ensure_nonempty,
         sqlite_connect=_sqlite_connect,
         json_to_db=_json_to_db,
-        touch_poll_marker=_touch_poll_marker,
         logger=logger,
     )
 
@@ -1446,7 +1440,6 @@ def _free_turn_followup_db_paths() -> list[Path]:
         storage_status=_STORAGE_STATUS,
         config=_CONFIG,
         sqlite_dir_from_cfg=_sqlite_dir_from_cfg,
-        logger=logger,
     )
 
 
@@ -1464,9 +1457,7 @@ def _claim_due_free_turn_followups(
         claim_timeout_seconds=claim_timeout_seconds,
         json_from_db=_json_from_db,
         sqlite_connect=_sqlite_connect,
-        poll_marker_due=_poll_marker_due,
         sqlite_has_rows_quietly=_sqlite_has_rows_quietly,
-        remove_poll_marker=_remove_poll_marker,
     )
 
 
@@ -1476,12 +1467,14 @@ def _mark_free_turn_followup(
     *,
     status: str,
     error: str | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> None:
     _free_turn._mark_free_turn_followup(
         db_path,
         followup_id,
         status=status,
         error=error,
+        connection=connection,
         sqlite_connect=_sqlite_connect,
     )
 
@@ -1500,6 +1493,7 @@ async def _run_free_turn_followup(row: dict[str, Any], db_path: Path) -> None:
         clear_inflight=_clear_inflight,
         require_owner=lambda user_id: _owner.require_owner(_CONFIG, user_id),
         logger=logger,
+        sqlite_connect=_sqlite_connect,
     )
 
 
@@ -4854,6 +4848,7 @@ async def conversation_turn(
                         continue_at=str(turn_contract.get("continue_at") or ""),
                         continue_reason=continuation_reason,
                         safe_payload=safe,
+                        turn_id=generation_metadata.get("turn_id"),
                     )
                 )
             elif continuation_service._claude_code:
@@ -5023,7 +5018,7 @@ async def conversation_turn_undo(
 
     state_lock = _get_memorize_lock(_memorize_lock_key(uid, soul_id))
     async with state_lock:
-        conversation_state, _, _ = _load_turn_state_and_soul_card(cid, user_id=uid, soul_id=soul_id)
+        conversation_state, _, db_path = _load_turn_state_and_soul_card(cid, user_id=uid, soul_id=soul_id)
         undo_snapshot = conversation_state.get("undo_snapshot")
         if not isinstance(undo_snapshot, dict):
             return {"status": "no_snapshot"}
@@ -5046,16 +5041,21 @@ async def conversation_turn_undo(
             current_intentions,
             undo_snapshot.get("annulled_intentions") or [],
         )
-        _write_conversation_state(
-            cid,
-            soul_id=soul_id,
-            user_id=uid,
-            updates={
-                "memory_cache": restored_memory_cache,
-                "intentions_active": restored_intentions,
-                "undo_snapshot": None,
-            },
-        )
+        con = _sqlite_connect(db_path)
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            _write_conversation_state(
+                cid, soul_id=soul_id, user_id=uid, connection=con,
+                updates={"memory_cache": restored_memory_cache,
+                         "intentions_active": restored_intentions, "undo_snapshot": None},
+            )
+            _ensure_free_turn_followups_schema(con)
+            con.execute("DELETE FROM free_turn_followups WHERE user_id = ? AND soul_id = ? "
+                        "AND conversation_id = ? AND status = 'pending' "
+                        "AND json_extract(payload_json, '$.turn_id') = ?", (uid, soul_id, cid, turn_id))
+            con.commit()
+        finally:
+            con.close()
         cleanup_warning = None
         if annulment_memory_ids:
             cleanup_failures = []
