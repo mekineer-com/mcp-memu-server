@@ -76,6 +76,48 @@ def read_soul_settings(path: Path | None) -> dict[str, Any]:
             return _read_soul_settings(con)
 
 
+def soul_db_identity(path: Path | None) -> tuple[Path, int, int, int] | None:
+    if path is None:
+        return None
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as con:
+        version = con.execute("PRAGMA user_version").fetchone()[0]
+    return path, stat.st_dev, stat.st_ino, version
+
+
+def reset_soul_db(path: Path, archive_path: Path) -> None:
+    """Back up and clear contents without unlinking other services' open handles."""
+    with soul_db_lock(path):
+        user_name = read_soul_name(path)
+        settings = read_soul_settings(path)
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True)) as con, con:
+            con.execute("PRAGMA foreign_keys=OFF")
+            con.execute("BEGIN IMMEDIATE")
+            version = con.execute("PRAGMA user_version").fetchone()[0]
+            with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+                staged = Path(staging) / "backup.db"
+                # A different reader sees the committed WAL while this writer excludes changes.
+                with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as source:
+                    with closing(sqlite3.connect(staged)) as backup:
+                        source.backup(backup)
+                        backup.execute("PRAGMA journal_mode=DELETE")
+                os.link(staged, archive_path)
+            for schema, name, kind, *_ in con.execute("PRAGMA table_list").fetchall():
+                if schema == "main" and kind in {"table", "virtual"} and (
+                    not name.startswith("sqlite_") or name == "sqlite_sequence"
+                ):
+                    con.execute('DELETE FROM "' + name.replace('"', '""') + '"')  # nosec B608 - quoted schema identifier
+            soul_state.ensure_schema(con)
+            con.execute("UPDATE soul_state SET user_name = ? WHERE id = 1", (user_name,))
+            if settings:
+                _write_soul_settings(con, settings)
+            # The file identity is unchanged; existing background fences also need this marker.
+            con.execute(f"PRAGMA user_version={version + 1}")
+
+
 def _base_dsn(config: dict[str, Any]) -> str:
     return normalize_sqlite_dsn(str((config.get("storage", {}).get("metadata_store") or {}).get("dsn") or ""))
 

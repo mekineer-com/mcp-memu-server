@@ -13,6 +13,7 @@ from fastapi import HTTPException
 
 from app.services.conversation_id import canonical_conversation_id
 from app.services.intention_state import validate_intentions
+from app.services.souls import soul_db_identity
 from app import procedural
 from app.services.turn_contract import format_memory_line, format_shaped_by_line
 
@@ -25,14 +26,8 @@ def _m() -> Any:
     return _main
 
 
-def _apimw_database_identity(path: Any) -> tuple[Any, int, int] | None:
-    if path is None:
-        return None
-    try:
-        identity = path.stat()
-    except FileNotFoundError:
-        return None
-    return path, identity.st_dev, identity.st_ino
+def _apimw_database_identity(path: Any) -> tuple[Any, int, int, int] | None:
+    return soul_db_identity(path)
 
 
 def _apimw_current(user_id: str, soul_id: str, conversation_id: str, identity: Any) -> bool:

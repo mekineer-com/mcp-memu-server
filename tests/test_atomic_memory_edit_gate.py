@@ -151,6 +151,8 @@ async def test_edit_claim_blocks_jobs_and_releases_queued_work(gate, monkeypatch
             with pytest.raises(HTTPException) as refused:
                 await main._memorize_owned(payload, BackgroundTasks(), True)
             assert refused.value.status_code == 409
+            response = await client.post("/memorize?rebuild=true", json=payload)
+            assert response.status_code == 409
             with pytest.raises(HTTPException) as refused:
                 main._consolidation_request_context(payload["conversation_id"], payload)
             assert refused.value.status_code == 409
@@ -171,3 +173,35 @@ async def test_edit_claim_blocks_jobs_and_releases_queued_work(gate, monkeypatch
     assert gate not in main._FORCED_MEMORIZE_INFLIGHT
     assert main._FORCED_MEMORIZE_RECHECK == {}
     assert len(queued) == 1
+
+
+@pytest.mark.asyncio
+async def test_rebuild_claim_blocks_http_edit_through_reset_and_reopen(gate, monkeypatch):
+    from threading import Event
+
+    main._write_conversation_state("chat:gate", **SCOPE, updates={})
+    entered, release = Event(), Event()
+    reset = main._memorize_endpoint.reset_soul_db
+    def held_reset(*args):
+        entered.set()
+        assert release.wait(5)
+        return reset(*args)
+    async def no_memorize(**_kwargs):
+        pass
+    monkeypatch.setattr(main._memorize_endpoint, "reset_soul_db", held_reset)
+    monkeypatch.setattr(main._memorize_endpoint, "run_memorize_segments", no_memorize)
+    monkeypatch.setattr(main, "_get_service_from_payload", lambda *_a, **_kw: object())
+    monkeypatch.setattr(main, "_safe_payload", deepcopy)
+    payload = {"conversation_id": "chat:gate", "user": SCOPE,
+               "conversation": [{"role": "user", "content": "Fictional reset"}]}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+        task = asyncio.create_task(client.post("/memorize?rebuild=true", json=payload))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            response = await client.post("/integration/atomic/memories", json={**SCOPE, "text": "Fictional edit"})
+            assert response.status_code == 409
+        finally:
+            release.set()
+            result = await task
+        assert result.status_code == 202, result.text
+    assert gate not in main._FORCED_MEMORIZE_INFLIGHT

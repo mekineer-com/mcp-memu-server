@@ -1,7 +1,6 @@
 import asyncio
 import hashlib
 import json
-import os
 import sqlite3
 import time as _time
 import traceback
@@ -20,7 +19,7 @@ from app.config import validate_soul_id
 from app.services.conversation_id import canonical_conversation_id
 from app.services.payload import _label_owner_messages, message_ts_ms
 from app.services.state import conversation_state_from_row, conversation_state_row, effective_digest_cursor_from_row
-from app.services.souls import soul_db_lock, read_soul_name, read_soul_settings, publish_soul_db
+from app.services.souls import soul_db_lock, reset_soul_db
 
 
 def write_segment_phase(
@@ -1171,25 +1170,19 @@ def _rebuild_soul_db(db_path: Path | None, safe: dict[str, Any], endpoint_ctx: M
     if db_path is None:
         return endpoint_ctx.get_service_from_payload(safe)
     with soul_db_lock(db_path):
-        if db_path is not None and db_path.exists():
-            user_name = read_soul_name(db_path)
-            settings = read_soul_settings(db_path)
+        if db_path.exists():
             ts = datetime.now(UTC).strftime("%y%m%d-%H%M%S")
             archive_path = db_path.with_suffix(f".bak-{ts}-{uuid4().hex}")
-            archive_files = [(db_path, archive_path)]
-            for wal_suffix in ("-wal", "-shm"):
-                wal_file = db_path.with_name(db_path.name + wal_suffix)
-                if wal_file.exists():
-                    archive_files.append((wal_file, archive_path.with_name(archive_path.name + wal_suffix)))
-            # Publish every file without replacing backups before removing any source.
-            for source, destination in archive_files:
-                os.link(source, destination)
-            for source, _destination in archive_files:
-                source.unlink()
-            if not publish_soul_db(db_path, user_name, settings=settings):
-                raise RuntimeError(f"Rebuild could not publish {db_path}; original database archived at {archive_path}")
+            reset_soul_db(db_path, archive_path)
             endpoint_ctx.base.logger.info("re-memorize: archived %s → %s", db_path.name, archive_path.name)
-            endpoint_ctx.clear_cached_services()
+            try:
+                endpoint_ctx.clear_cached_services()
+                return endpoint_ctx.get_service_from_payload(safe)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=exc.status_code if isinstance(exc, HTTPException) else 500,
+                    detail=f"Rebuild reset {db_path}, but service initialization failed; original database archived at {archive_path}: {exc}",
+                ) from exc
         return endpoint_ctx.get_service_from_payload(safe)
 
 
@@ -1267,7 +1260,7 @@ async def memorize_endpoint(
                 db_path = endpoint_ctx.sqlite_current_path(uid, soul_id)
                 rebuilding = asyncio.get_running_loop().run_in_executor(None, _rebuild_soul_db, db_path, safe, endpoint_ctx)
                 cancelled = None
-                # Keep the work claim until filesystem replacement and reopening finish.
+                # Keep the work claim until reset and service reacquisition finish.
                 while True:
                     try:
                         svc = await asyncio.shield(rebuilding)

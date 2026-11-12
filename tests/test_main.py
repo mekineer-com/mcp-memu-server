@@ -4591,7 +4591,7 @@ async def test_background_readers_share_native_sources_and_import_bounds(tmp_pat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["reply", "appended", "advanced", "digest", "policy", "claim", "paused", "import",
-                                    "deleted", "deleted_db", "replaced_db", "failure", "newer_error", "failure_newer_error"])
+                                    "deleted", "deleted_db", "replaced_db", "reset_db", "failure", "newer_error", "failure_newer_error"])
 async def test_rollup_provider_wait_releases_reply_lock_and_rechecks_state(monkeypatch, change):
     scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
     cid = "chat:rollup-wait"
@@ -4650,6 +4650,9 @@ async def test_rollup_provider_wait_releases_reply_lock_and_rechecks_state(monke
             elif change == "replaced_db":
                 path.rename(path.with_suffix(".old"))
                 main._write_conversation_state(cid, **scope, updates=initial)
+            elif change == "reset_db":
+                souls.reset_soul_db(path, path.with_suffix(".bak-reset"))
+                main._write_conversation_state(cid, **scope, updates=initial)
             elif change == "appended":
                 tail.append({**tail[-1], "content": "A newer fictional row", "source_conversation_index": 13})
             elif change in {"newer_error", "failure_newer_error"}:
@@ -4674,7 +4677,7 @@ async def test_rollup_provider_wait_releases_reply_lock_and_rechecks_state(monke
         if change == "deleted":
             assert state is None
             return
-        if change != "replaced_db":
+        if change not in {"replaced_db", "reset_db"}:
             assert main._load_turn_state_and_soul_card(cid, **scope)[0]["memory_cache"] == ["Fictional concurrent reply memory"]
         assert state["rolling_summary"] == ("New fictional summary" if change in {"reply", "appended", "newer_error"} else initial["rolling_summary"])
         if change in {"reply", "appended"}:

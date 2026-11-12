@@ -9,7 +9,7 @@ import pytest
 
 from app import main
 from tests import AnchorService, SavedBatchService
-from app.services import apimw, conversation_sources
+from app.services import apimw, conversation_sources, souls
 from app import procedural
 from fastapi import HTTPException
 from memu.app.retrieve import RetrieveMixin
@@ -115,7 +115,7 @@ def test_prior_context_normalizes_identifiers_without_mutating_input():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["unchanged", "consume", "failure", "cancel", "replace", "retire", "paused", "before_start", "stale_prior"])
+@pytest.mark.parametrize("change", ["unchanged", "consume", "failure", "cancel", "replace", "reset", "retire", "paused", "before_start", "stale_prior"])
 async def test_apimw_embedding_wait_preserves_replies_and_publication(monkeypatch, change):
     scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
     cid = "chat:apimw-concurrent"
@@ -161,6 +161,8 @@ async def test_apimw_embedding_wait_preserves_replies_and_publication(monkeypatc
             assert state()["last_background_error"] is None and items == []
             if change == "replace":
                 replace()
+            elif change == "reset":
+                souls.reset_soul_db(path, path.with_suffix(".bak-reset"))
             else:
                 updates = {"memory_cache": ["Concurrent reply"], "last_background_error": "apimw_failed: newer",
                            "last_background_error_at": "2026-01-02T00:00:00Z"}

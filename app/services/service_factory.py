@@ -12,7 +12,7 @@ from memu.app import MemoryService
 from memu.app.settings import LLMConfig
 
 from app.config import SoulIdError, validate_chat_profile
-from app.services.souls import read_soul_name
+from app.services.souls import read_soul_name, soul_db_identity
 
 
 _SERVICES: dict[str, MemoryService] = {}
@@ -97,14 +97,15 @@ def _service_storage_fingerprint(
     p = f.expanduser().resolve()
     dev = None
     ino = None
+    version = None
     try:
-        st = p.stat()
-        dev = int(st.st_dev)
-        ino = int(st.st_ino)
+        identity = soul_db_identity(p)
+        if identity is not None:
+            _, dev, ino, version = identity
     except OSError:
         logger.debug("service storage fingerprint stat failed for %s", p, exc_info=True)
 
-    return {"provider": "sqlite", "dsn": dsn, "path": str(p), "dev": dev, "ino": ino}
+    return {"provider": "sqlite", "dsn": dsn, "path": str(p), "dev": dev, "ino": ino, "version": version}
 
 
 def _derive_service_key(payload: dict[str, Any], *, extract_scope: Any) -> str:

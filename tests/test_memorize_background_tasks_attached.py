@@ -533,23 +533,31 @@ async def test_rebuild_rechecks_running_work_after_waiting_for_lock(monkeypatch,
 
 
 @pytest.mark.parametrize("running", [{}, {("u2", "TestSoul"): False}, {("u1", "OtherSoul"): False}])
-@pytest.mark.parametrize("collision_suffix", [None, "", "-wal", "-shm"])
+@pytest.mark.parametrize("collision", [False, True])
 def test_rebuild_archives_db_and_service_reacquired_after_archive(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
     running,
-    collision_suffix,
+    collision,
     capsys,
 ) -> None:
-    """rebuild=True must archive the DB and re-acquire the service AFTER the archive."""
+    """Rebuild publishes an independent WAL-aware backup before reacquiring service."""
     db_file = tmp_path / "TestSoul.db"
     souls.publish_soul_db(db_file, "DifferentHuman")
-    with sqlite3.connect(db_file) as con:
+    con = sqlite3.connect(db_file)
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA wal_autocheckpoint=0")
         con.execute("CREATE TABLE rebuild_sentinel (value TEXT)")
         con.execute("INSERT INTO rebuild_sentinel VALUES ('original data')")
-    con.close()
-    original_bytes = db_file.read_bytes()
+        con.execute("CREATE VIRTUAL TABLE rebuild_words USING fts5(value)")
+        con.execute("INSERT INTO rebuild_words VALUES ('original text')")
+        con.execute("CREATE TABLE rebuild_sequence (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+        con.execute("INSERT INTO rebuild_sequence DEFAULT VALUES")
+        con.commit()
+    finally:
+        con.close()
 
     class FrozenDateTime(datetime):
         @classmethod
@@ -565,13 +573,14 @@ def test_rebuild_archives_db_and_service_reacquired_after_archive(
     })
 
     call_order: list[str] = []
-    publish = memorize_endpoint.publish_soul_db
+    reset = memorize_endpoint.reset_soul_db
 
-    def record_publish(path, user_name, **kwargs):
-        call_order.append("published")
-        return publish(path, user_name, **kwargs)
+    def record_reset(path, archive):
+        result = reset(path, archive)
+        call_order.append("reset")
+        return result
 
-    monkeypatch.setattr(memorize_endpoint, "publish_soul_db", record_publish)
+    monkeypatch.setattr(memorize_endpoint, "reset_soul_db", record_reset)
 
     def fake_sqlite_current_path(uid: str, soul_id: str):
         return db_file
@@ -593,53 +602,62 @@ def test_rebuild_archives_db_and_service_reacquired_after_archive(
     monkeypatch.setattr(main_module, "_write_conversation_state", fake_write_conversation_state)
     monkeypatch.setattr(main_module, "_get_storage_dir", lambda _cfg: tmp_path)
 
-    # Fabricated sidecar bytes test archival, not SQLite's journal reader.
-    monkeypatch.setattr(memorize_endpoint, "read_soul_name", lambda _path: "DifferentHuman")
-    monkeypatch.setattr(memorize_endpoint, "read_soul_settings", lambda _path: {})
-    monkeypatch.setattr(souls, "read_soul_name", lambda _path: "DifferentHuman")
     archives = []
     for index in (1, 2):
-        source_bytes = db_file.read_bytes()
-        sidecars = {suffix: f"rebuild {index}{suffix}".encode() for suffix in ("-wal", "-shm")}
-        for suffix, contents in sidecars.items():
-            db_file.with_name(db_file.name + suffix).write_bytes(contents)
+        # Keep an actual WAL writer and an old read snapshot open across reset.
+        writer = sqlite3.connect(db_file)
+        writer.execute("INSERT INTO rebuild_sentinel VALUES (?)", (f"WAL data {index}",))
+        writer.commit()
+        reader = sqlite3.connect(db_file)
+        reader.execute("BEGIN")
+        before = reader.execute("SELECT value FROM rebuild_sentinel").fetchall()
+        assert Path(str(db_file) + "-wal").stat().st_size > 0
+        identity = souls.soul_db_identity(db_file)
         archive = db_file.with_suffix(f".bak-261010-120000-{UUID(int=index).hex}")
-        if collision_suffix is not None:
-            collision = archive.with_name(archive.name + collision_suffix)
-            collision.write_bytes(b"existing backup")
-
-        resp = client.post("/memorize?rebuild=true", json=_make_stub_payload("u1", "TestSoul", "chat:cid-r"))
-        if collision_suffix is not None:
+        if collision:
+            archive.write_bytes(b"existing backup")
+        try:
+            resp = client.post("/memorize?rebuild=true", json=_make_stub_payload("u1", "TestSoul", "chat:cid-r"))
+            assert reader.execute("SELECT value FROM rebuild_sentinel").fetchall() == before
+            reader.rollback()
+            if not collision:
+                assert reader.execute("SELECT COUNT(*) FROM rebuild_sentinel").fetchone()[0] == 0
+        finally:
+            reader.close()
+            writer.close()
+        if collision:
             assert resp.status_code == 500, resp.text
             error = capsys.readouterr().err
             assert "FileExistsError" in error
-            assert str(collision) in error
-            for suffix in ("", "-wal", "-shm"):
-                if suffix == collision_suffix:
-                    break
-                assert archive.with_name(archive.name + suffix).samefile(db_file.with_name(db_file.name + suffix))
-            assert collision.read_bytes() == b"existing backup"
-            assert db_file.read_bytes() == original_bytes
-            for suffix, contents in sidecars.items():
-                assert db_file.with_name(db_file.name + suffix).read_bytes() == contents
+            assert archive.name in error
+            assert archive.read_bytes() == b"existing backup"
+            assert souls.soul_db_identity(db_file) == identity
+            with sqlite3.connect(db_file) as check:
+                assert check.execute("SELECT value FROM rebuild_sentinel").fetchall() == before
+            check.close()
             assert call_order == []
             return
 
         assert resp.status_code in (200, 202), f"status={resp.status_code} body={resp.text[:300]}"
-        assert archive.read_bytes() == source_bytes
-        for suffix, contents in sidecars.items():
-            assert archive.with_name(archive.name + suffix).read_bytes() == contents
-            assert not db_file.with_name(db_file.name + suffix).exists()
+        assert not archive.samefile(db_file)
+        assert souls.soul_db_identity(db_file) == (*identity[:3], identity[3] + 1)
+        with sqlite3.connect(f"{archive.as_uri()}?mode=ro", uri=True) as check:
+            assert check.execute("SELECT value FROM rebuild_sentinel").fetchall() == before
+            assert check.execute("SELECT value FROM rebuild_words").fetchall() == ([("original text",)] if index == 1 else [])
+            assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        check.close()
+        with sqlite3.connect(db_file) as check:
+            assert check.execute("SELECT COUNT(*) FROM rebuild_words").fetchone()[0] == 0
+            assert check.execute("SELECT COUNT(*) FROM sqlite_sequence").fetchone()[0] == 0
+        check.close()
         assert souls.read_soul_name(db_file) == souls.read_soul_name(archive) == "DifferentHuman"
-        assert call_order == ["published", "cleared", "get_service"] * index
+        assert call_order == ["reset", "cleared", "get_service"] * index
         archives.append(archive)
 
-    assert archives[0].read_bytes() == original_bytes
-    assert archives[0].with_name(archives[0].name + "-wal").read_bytes() == b"rebuild 1-wal"
-    assert archives[0].with_name(archives[0].name + "-shm").read_bytes() == b"rebuild 1-shm"
-    assert set(tmp_path.glob("TestSoul.bak-*")) == {
-        path.with_name(path.name + suffix) for path in archives for suffix in ("", "-wal", "-shm")
-    }
+    with sqlite3.connect(archives[0]) as check:
+        assert check.execute("SELECT value FROM rebuild_sentinel").fetchall() == [("original data",), ("WAL data 1",)]
+    check.close()
+    assert set(tmp_path.glob("TestSoul.bak-*")) == set(archives)
 
 
 @pytest.mark.parametrize("settings", [
@@ -682,15 +700,15 @@ async def test_rebuild_wait_keeps_loop_responsive_and_drains_on_cancellation(mon
     path = souls._path(main_module._CONFIG, "TestSoul")
     souls.publish_soul_db(path, "TestOwner", settings={"mental_health_addon": True})
     entered, release, timed_out = Event(), Event(), Event()
-    publish = memorize_endpoint.publish_soul_db
+    reset = memorize_endpoint.reset_soul_db
 
-    def held_publish(*args, **kwargs):
+    def held_reset(*args, **kwargs):
         entered.set()
         if not release.wait(timeout=3):
             timed_out.set()
-        return publish(*args, **kwargs)
+        return reset(*args, **kwargs)
 
-    monkeypatch.setattr(memorize_endpoint, "publish_soul_db", held_publish)
+    monkeypatch.setattr(memorize_endpoint, "reset_soul_db", held_reset)
     monkeypatch.setattr(main_module, "_get_service_from_payload", lambda *_a, **_k: object())
     tasks = BackgroundTasks()
     marker = main_module._memorize_lock_key("TestOwner", "TestSoul")
@@ -717,21 +735,48 @@ async def test_rebuild_wait_keeps_loop_responsive_and_drains_on_cancellation(mon
     assert souls.read_soul_settings(path) == {"mental_health_addon": True}
 
 
-def test_rebuild_reports_a_lost_publish_with_the_archive_path(client, monkeypatch, capsys):
+def test_rebuild_reports_committed_reset_if_service_initialization_fails(client, monkeypatch):
     owner.create_owner(main_module._CONFIG, "TestOwner")
     path = souls._path(main_module._CONFIG, "TestSoul")
     souls.publish_soul_db(path, "TestOwner", settings={"mental_health_addon": True})
-    def occupied(destination, *_args, **_kwargs):
-        destination.touch()
-        return False
-    monkeypatch.setattr(memorize_endpoint, "publish_soul_db", occupied)
+    before = souls.soul_db_identity(path)
+    def unavailable(*_args, **_kwargs):
+        raise RuntimeError("Fictional initialization failure")
+    monkeypatch.setattr(main_module, "_get_service_from_payload", unavailable)
     response = client.post("/memorize?rebuild=true", json=_make_stub_payload("TestOwner", "TestSoul", "chat:publish-race"))
     assert response.status_code == 500
     archive, = (candidate for candidate in path.parent.glob("TestSoul.bak-*")
                 if not candidate.name.endswith(("-wal", "-shm")))
-    assert str(archive) in capsys.readouterr().err
+    error = response.json()["detail"]
+    assert "service initialization failed" in error and archive.name in error
+    assert souls.soul_db_identity(path) == (*before[:3], before[3] + 1)
     assert souls.read_soul_name(archive) == "TestOwner"
     assert souls.read_soul_settings(archive) == {"mental_health_addon": True}
+
+
+def test_rebuild_reset_failure_rolls_back_all_contents_and_keeps_backup(tmp_path, monkeypatch):
+    path = tmp_path / "TestSoul.db"
+    archive = tmp_path / "TestSoul.bak-rollback"
+    souls.publish_soul_db(path, "TestHuman", settings={"mental_health_addon": False})
+    with sqlite3.connect(path) as con:
+        con.execute("CREATE TABLE reset_sentinel (value TEXT)")
+        con.execute("INSERT INTO reset_sentinel VALUES ('original')")
+    con.close()
+    before = souls.soul_db_identity(path)
+    def fail_settings(*_args):
+        raise RuntimeError("Fictional reset failure")
+    monkeypatch.setattr(souls, "_write_soul_settings", fail_settings)
+    with pytest.raises(RuntimeError, match="Fictional reset failure"):
+        souls.reset_soul_db(path, archive)
+    assert souls.soul_db_identity(path) == before
+    assert archive.exists() and not archive.samefile(path)
+    for file in (path, archive):
+        assert souls.read_soul_name(file) == "TestHuman"
+        assert souls.read_soul_settings(file) == {"mental_health_addon": False}
+        with sqlite3.connect(file) as con:
+            assert con.execute("SELECT value FROM reset_sentinel").fetchall() == [("original",)]
+            assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        con.close()
 
 
 def test_rebuild_serializes_settings_patch_with_database_replacement(client, monkeypatch):
@@ -740,12 +785,12 @@ def test_rebuild_serializes_settings_patch_with_database_replacement(client, mon
     souls.publish_soul_db(path, "TestOwner", settings={"mental_health_addon": False})
     monkeypatch.setattr(memorize_endpoint, "run_memorize_segments", _noop_run)
     replacing, release, saving = Event(), Event(), Event()
-    publish = memorize_endpoint.publish_soul_db
+    reset = memorize_endpoint.reset_soul_db
 
-    def delayed_publish(*args, **kwargs):
+    def delayed_reset(*args, **kwargs):
         replacing.set()
         assert release.wait(timeout=5)
-        return publish(*args, **kwargs)
+        return reset(*args, **kwargs)
 
     lock_for = souls.soul_db_lock
     lock = lock_for(path)
@@ -758,7 +803,7 @@ def test_rebuild_serializes_settings_patch_with_database_replacement(client, mon
             return lock.__exit__(*args)
     monkeypatch.setattr(souls, "soul_db_lock", lambda requested: ObservedLock() if requested == path else lock_for(requested))
 
-    monkeypatch.setattr(memorize_endpoint, "publish_soul_db", delayed_publish)
+    monkeypatch.setattr(memorize_endpoint, "reset_soul_db", delayed_reset)
     with ThreadPoolExecutor(max_workers=2) as pool:
         rebuilding = pool.submit(client.post, "/memorize?rebuild=true",
                                  json=_make_stub_payload("TestOwner", "TestSoul", "chat:settings-race"))
@@ -814,7 +859,7 @@ async def test_reply_publication_tracks_rebuild_without_invalidating_active_sett
         assert connection.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
         old_handle = connection.connection.driver_connection
     assert engine.pool.checkedout() == 0
-    old_identity = (path.stat().st_dev, path.stat().st_ino)
+    old_identity = souls.soul_db_identity(path)
     checkouts = []
     event.listen(engine, "checkout", lambda connection, *_args: checkouts.append(connection))
     waiting, resume = asyncio.Event(), asyncio.Event()
@@ -867,8 +912,9 @@ async def test_reply_publication_tracks_rebuild_without_invalidating_active_sett
             await background()
             archive, = (candidate for candidate in path.parent.glob("TestSoul.bak-*")
                         if not candidate.name.endswith(("-wal", "-shm")))
-            assert (archive.stat().st_dev, archive.stat().st_ino) == old_identity
-            assert (path.stat().st_dev, path.stat().st_ino) != old_identity
+            assert not archive.samefile(path)
+            assert souls.soul_db_identity(archive)[3] == old_identity[3]
+            assert souls.soul_db_identity(path) == (*old_identity[:3], old_identity[3] + 1)
         else:
             # A settings refresh must not revalidate the active reply's old model.
             llm = main_module._CONFIG["llm"]

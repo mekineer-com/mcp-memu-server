@@ -355,7 +355,7 @@ async def _run_background_rollup_for_conversation(
         db_path = _sqlite_current_path(uid, sid)
         if db_path is None or not db_path.exists():
             return "skipped_no_db"
-        identity = db_path.stat()
+        identity = _souls.soul_db_identity(db_path)
         con = _sqlite_connect(db_path, mode="rw")
         try:
             con.row_factory = sqlite3.Row
@@ -375,8 +375,7 @@ async def _run_background_rollup_for_conversation(
                 return False
             if _sqlite_current_path(uid, sid) != db_path:
                 return False
-            current_identity = db_path.stat()
-            if (identity.st_dev, identity.st_ino) != (current_identity.st_dev, current_identity.st_ino):
+            if identity != _souls.soul_db_identity(db_path):
                 return False
             if _soul_activity_pause(uid, sid) or _memorize_lock_key(uid, sid) in _FORCED_MEMORIZE_INFLIGHT:
                 return False
@@ -1706,7 +1705,7 @@ def _annulment_service_current(service: MemoryService, scope: dict[str, Any]) ->
         return False
     identity = _apimw._apimw_database_identity(_sqlite_current_path(scope["user_id"], scope["soul_id"]))
     return identity is not None and identity == (
-        Path(fingerprint["path"]), fingerprint["dev"], fingerprint["ino"],
+        Path(fingerprint["path"]), fingerprint["dev"], fingerprint["ino"], fingerprint["version"],
     )
 
 

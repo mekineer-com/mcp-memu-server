@@ -1,5 +1,6 @@
 import gc
 import logging
+import sqlite3
 import weakref
 from copy import deepcopy
 from types import SimpleNamespace
@@ -56,6 +57,16 @@ def test_storage_fingerprint_treats_omitted_provider_as_sqlite(tmp_path) -> None
 
     assert fingerprint["provider"] == "sqlite"
     assert fingerprint["ino"] == database.stat().st_ino
+    with sqlite3.connect(database) as con:
+        con.execute("PRAGMA user_version=2")
+    con.close()
+    after = service_factory._service_storage_fingerprint(
+        {"metadata_store": {"dsn": f"sqlite:///{database}"}},
+        sqlite_file_from_dsn=lambda _dsn: database,
+        logger=logging.getLogger("test.service_factory"),
+    )
+    assert after["ino"] == fingerprint["ino"]
+    assert fingerprint["version"] == 0 and after["version"] == 2
 
 
 @pytest.mark.parametrize("reason", ["clear", "eviction", "fingerprint"])
