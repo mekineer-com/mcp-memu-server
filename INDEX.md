@@ -130,13 +130,14 @@ mcp-memu-server/
 | `/souls/{soul_id}/narrative_suggestion` | POST | Apply a soul-evaluated narrative change with history + old-self snapshot; reject concurrent self-description changes before saving |
 | `/owner` | GET/POST | Loopback-only read/create contract for the one OpenAlma user identity |
 | `/integration/mentra/owner` | GET | Keyless private-network Iris discovery of the shared owner; creation belongs to the launcher's loopback `/owner` route |
-| `/pending` | GET | Review queue: unapproved memories/dossiers and persistent narrative self |
+| `/pending` | GET | Unapproved memories, dossiers, and soul summaries; Atomic memory edits include prior text, and recent removals include their references |
 | `/soul-summary/{kind}` | PATCH | Journal and approve an Atomic manual correction with snapshot guard |
 | `/soul-summary/{kind}/approve` | POST | Approve the displayed soul-summary value with snapshot guard |
-| `/memory/{item_id}` | GET | Single memory detail with graph context |
+| `/memory/{item_id}` | GET | Detail by atom ID or `memory-ref:M#`, including dossier citations |
 | `/memory/{item_id}` | PATCH | Snapshot-guarded memory edit (write-live, approve-later) |
 | `/memory/{item_id}/approve` | POST | Snapshot-guarded approval of the displayed memory value |
 | `/memory/{item_id}` | DELETE | Snapshot-guarded hard-delete with dependent cleanup (fts, edit_history, triples) |
+| `/memory/{item_id}/agent-removal` | DELETE | Same citation-checked delete, recording removed references for Approvals |
 | `/category/{category_id}` | PATCH | Edit dossier title/description/prose with snapshot guard |
 | `/category/{category_id}/memory/{memory_id}` | PUT/DELETE | Snapshot-guarded dossier membership attach/detach |
 | `/category/{category_id}/approve` | POST | Bless current category summary |

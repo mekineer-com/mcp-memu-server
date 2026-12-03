@@ -7248,14 +7248,16 @@ def test_memory_graph_item_approve_endpoint_uses_scoped_service(monkeypatch: pyt
     assert calls["expected_summary"] == "shown"
 
 
-def test_memory_graph_item_delete_endpoint_uses_scoped_service(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("agent", [False, True])
+def test_memory_graph_item_delete_endpoint_uses_scoped_service(monkeypatch: pytest.MonkeyPatch, agent: bool):
     calls: dict[str, object] = {}
 
     class _Svc:
-        def graph_delete_memory(self, item_id, *, where, expected_summary):
+        def graph_delete_memory(self, item_id, *, where, expected_summary, record_atomic_removals):
             calls["item_id"] = item_id
             calls["where"] = where
             calls["expected_summary"] = expected_summary
+            calls["record_atomic_removals"] = record_atomic_removals
             return {"id": item_id}
 
     def _fake_service(payload, **_kwargs):
@@ -7265,7 +7267,7 @@ def test_memory_graph_item_delete_endpoint_uses_scoped_service(monkeypatch: pyte
     monkeypatch.setattr(main, "_get_service_from_payload", _fake_service)
 
     out = asyncio.run(
-        _route_endpoint("memory_graph_item_delete")(
+        _route_endpoint("atomic_agent_memory_remove" if agent else "memory_graph_item_delete")(
             item_id="memory:m1",
             user_id="u",
             soul_id="s",
@@ -7277,15 +7279,17 @@ def test_memory_graph_item_delete_endpoint_uses_scoped_service(monkeypatch: pyte
     assert calls["payload"] == {"user": {"user_id": "u", "soul_id": "s"}}
     assert calls["where"] == {"user_id": "u", "soul_id": "s"}
     assert calls["expected_summary"] == "shown"
+    assert calls["record_atomic_removals"] is agent
 
 
 def test_memory_graph_item_delete_returns_citation_conflict(monkeypatch: pytest.MonkeyPatch):
     usage = {"id": "category:fictional", "name": "Fictional dossier", "cited": True}
 
     class _Svc:
-        def graph_delete_memory(self, _item_id, *, where, expected_summary):
+        def graph_delete_memory(self, _item_id, *, where, expected_summary, record_atomic_removals):
             assert where == {"user_id": "u", "soul_id": "s"}
             assert expected_summary == "shown"
+            assert record_atomic_removals is False
             raise main.MemoryCitationConflictError([usage])
 
     monkeypatch.setattr(main, "_get_service_from_payload", lambda _payload, **_kwargs: _Svc())

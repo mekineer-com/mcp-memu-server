@@ -298,12 +298,13 @@ def register_review_routes(
         return item
 
 
-    @app.delete("/memory/{item_id}", operation_id="memory_graph_item_delete")
-    async def memory_graph_item_delete(
+    def _delete_memory(
         item_id: str,
         user_id: str,
         soul_id: str,
         displayed_summary: str,
+        *,
+        record_atomic_removals: bool,
     ):
         uid = str(user_id or "").strip()
         sid = str(soul_id or "").strip()
@@ -312,7 +313,10 @@ def register_review_routes(
         scope = {"user_id": uid, "soul_id": sid}
         svc = get_service({"user": scope})
         try:
-            item = svc.graph_delete_memory(item_id, where=scope, expected_summary=displayed_summary)
+            item = svc.graph_delete_memory(
+                item_id, where=scope, expected_summary=displayed_summary,
+                record_atomic_removals=record_atomic_removals,
+            )
         except MemoryCitationConflictError as exc:
             raise HTTPException(
                 status_code=409,
@@ -324,6 +328,16 @@ def register_review_routes(
         if item is None:
             raise HTTPException(status_code=404, detail="memory not found")
         return item
+
+
+    @app.delete("/memory/{item_id}", operation_id="memory_graph_item_delete")
+    async def memory_graph_item_delete(item_id: str, user_id: str, soul_id: str, displayed_summary: str):
+        return _delete_memory(item_id, user_id, soul_id, displayed_summary, record_atomic_removals=False)
+
+
+    @app.delete("/memory/{item_id}/agent-removal", operation_id="atomic_agent_memory_remove")
+    async def atomic_agent_memory_remove(item_id: str, user_id: str, soul_id: str, displayed_summary: str):
+        return _delete_memory(item_id, user_id, soul_id, displayed_summary, record_atomic_removals=True)
 
 
     @app.patch("/category/{category_id}", operation_id="memory_graph_category_update")
