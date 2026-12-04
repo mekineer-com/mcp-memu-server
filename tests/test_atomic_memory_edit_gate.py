@@ -37,6 +37,7 @@ async def test_running_memory_work_refuses_every_atomic_mutation(gate, monkeypat
     monkeypatch.setattr(main, "_get_service_from_payload", lambda *_a, **_kw: pytest.fail("mutation reached service"))
     cases = [
         ("PATCH", "/memory/m1"), ("POST", "/memory/m1/approve"), ("DELETE", "/memory/m1"),
+        ("DELETE", "/memory/m1/agent-removal"),
         ("PATCH", "/category/c1"), ("POST", "/category/c1/approve"),
         ("PUT", "/category/c1/memory/m1"), ("DELETE", "/category/c1/memory/m1"),
         ("PATCH", "/soul-summary/narrative_self"), ("POST", "/soul-summary/narrative_self/approve"),
