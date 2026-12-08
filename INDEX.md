@@ -106,6 +106,8 @@ mcp-memu-server/
 | `/integration/atomic/chat_profile` | GET | Scoped `api`/`claude_code` profile with required usable capacity; API settings include credentials (do not log). CLI metadata includes `admission_error` (empty when ready), without API settings. Helper refusal is enforced at model admission, not reads or saved-recap publication. Paused Soul returns 409. |
 | `/integration/atomic/prompt_log` | POST | Atomic prompt-log sink (writes to `mcp-memu-server.log` when `debug.log_prompts` enabled) |
 | `/integration/atomic/atoms` | GET | Paginated atom list with canonical dossier metadata; `category_id`/`tag_id` filter, `cursor` pagination |
+| `/integration/atomic/memories` | POST | Gated human creation: body `user_id`, `soul_id`, `text`; saves approved knowledge |
+| `/integration/atomic/memories/from-chat` | POST | Same gate and trusted scope/text, plus required `memory_type` (profile, behavior, social, knowledge, episode), optional `source_role` (soul, user, peer, entity, environment), and optional episode-only `day` (YYYY-MM-DD). Saves pending; returns the committed node with canonical `id` and stable `memory_ref`. Atomic owns replay and change publication. |
 | `/integration/atomic/tags` | GET | Category/tag list with kind, activity state, and counts |
 | `/integration/atomic/entities` | GET/POST | Scoped entity list or create-always entity write |
 | `/integration/atomic/entities/{entity_id}` | GET/PATCH/DELETE | Scoped entity detail, stable-ID name/free-text-type/alias edit, or deletion with hidden-link cleanup in one transaction. Current mentions from active memories and identity/dossier/speaker safeguards still block deletion |

@@ -42,6 +42,7 @@ async def test_running_memory_work_refuses_every_atomic_mutation(gate, monkeypat
         ("PUT", "/category/c1/memory/m1"), ("DELETE", "/category/c1/memory/m1"),
         ("PATCH", "/soul-summary/narrative_self"), ("POST", "/soul-summary/narrative_self/approve"),
         ("POST", "/integration/atomic/memories"), ("POST", "/integration/atomic/entities"),
+        ("POST", "/integration/atomic/memories/from-chat"),
         ("PATCH", "/integration/atomic/entities/e1"), ("DELETE", "/integration/atomic/entities/e1"),
         ("POST", "/integration/atomic/entities/e1/merge"), ("POST", "/integration/atomic/entities/e1/ignore"),
         ("POST", "/integration/atomic/entities/e1/restore"),
@@ -54,9 +55,14 @@ async def test_running_memory_work_refuses_every_atomic_mutation(gate, monkeypat
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
         for method, path in cases:
             params = {**SCOPE, "displayed_summary": "Original"}
-            if path == "/integration/atomic/memories" or (path.startswith("/souls/") and method != "DELETE"):
+            if (path.startswith("/integration/atomic/memories") and method == "POST") or (
+                path.startswith("/souls/") and method != "DELETE"
+            ):
                 params = {"user_id": "OtherOwner", "soul_id": "OtherSoul"}
-            response = await client.request(method, path, params=params, json={**SCOPE, "text": "A fictional memory"})
+            body = {**SCOPE, "text": "A fictional memory"}
+            if path.endswith("/from-chat"):
+                body["memory_type"] = "knowledge"
+            response = await client.request(method, path, params=params, json=body)
             assert response.status_code == 409, (method, path, response.text)
             assert "try again" in response.json()["detail"]
     assert (gate in main._FORCED_MEMORIZE_INFLIGHT) == (job != "consolidation")
@@ -102,6 +108,70 @@ async def test_malformed_manual_memory_body_keeps_validation(gate, monkeypatch):
     monkeypatch.setattr(main, "_get_service_from_payload", lambda *_a, **_kw: pytest.fail("invalid body reached service"))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
         response = await client.post("/integration/atomic/memories", content="{", headers={"content-type": "application/json"})
+    assert response.status_code == 422
+    assert main._FORCED_MEMORIZE_INFLIGHT == {}
+
+
+@pytest.mark.asyncio
+async def test_chat_memory_creation_reread_and_review(gate, monkeypatch):
+    svc = main.MemoryService(
+        database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
+        user_config={"model": main.STUserModel},
+    )
+
+    class Embedder:
+        async def embed(self, texts):
+            return [[0.4, 0.6] for _ in texts]
+
+    monkeypatch.setattr(svc, "_select_embedding_client", lambda _: Embedder())
+    monkeypatch.setattr(main, "_get_service_from_payload", lambda _: svc)
+    route = "/integration/atomic/memories"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+        human = await client.post(route, json={**SCOPE, "text": "  Blue glass refracts light.\n"})
+        chat = await client.post(f"{route}/from-chat", json={
+            **SCOPE, "text": "  At Cloud Harbor we watched the paper regatta.\n",
+            "memory_type": "episode", "source_role": "peer", "day": "2024-02-29",
+        })
+        assert (human.status_code, chat.status_code) == (200, 201), (human.text, chat.text)
+        assert human.json()["approved_at"] is not None
+        created = chat.json()
+        assert created["approved_at"] is None
+        assert created["memory_ref"] != human.json()["memory_ref"]
+        reread = await client.get(f"/memory/memory-ref:M{created['memory_ref']}", params=SCOPE)
+        assert reread.json() == created
+        assert created["summary"] == "  At Cloud Harbor we watched the paper regatta.\n"
+        assert created["memory_type"] == "episode"
+        assert created["happened_at"].split("T")[0] == "2024-02-29"
+        misplaced_date = await client.post(f"{route}/from-chat", json={
+            **SCOPE, "text": "Blue glass refracts light.", "memory_type": "knowledge", "day": "2024-02-29",
+        })
+        assert misplaced_date.status_code == 400
+        out_of_range_day = await client.post(f"{route}/from-chat", json={
+            **SCOPE, "text": "The regatta began.", "memory_type": "episode", "day": "0001-01-01",
+        })
+        assert out_of_range_day.status_code == 400
+        pending = await client.get("/pending", params=SCOPE)
+        assert [row["id"] for row in pending.json()["items"]] == [created["id"]]
+        assert "previous_summary" not in pending.json()["items"][0]
+        other = await client.get(f"/memory/{created['id']}", params={**SCOPE, "soul_id": "OtherSoul"})
+        assert other.status_code == 404
+    assert svc._get_database().memory_item_repo.list_items(SCOPE)[created["memory_id"]].source_role == "peer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [
+    {}, {"memory_type": "reflection"}, {"memory_type": "episode", "source_role": "assistant"},
+    {"memory_type": "episode", "day": "2024-02-30"},
+    {"memory_type": "episode", "day": "2024-02-29T00:00:00"},
+    {"memory_type": "knowledge", "approved": True}, {"memory_type": "knowledge", "edited_by": "user"},
+    {"memory_type": "knowledge", "where": {"soul_id": "OtherSoul"}},
+])
+async def test_invalid_chat_memory_body_never_reaches_service(gate, monkeypatch, fields):
+    monkeypatch.setattr(main, "_get_service_from_payload", lambda _: pytest.fail("invalid body reached service"))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+        response = await client.post(
+            "/integration/atomic/memories/from-chat", json={**SCOPE, "text": "Fictional", **fields},
+        )
     assert response.status_code == 422
     assert main._FORCED_MEMORIZE_INFLIGHT == {}
 

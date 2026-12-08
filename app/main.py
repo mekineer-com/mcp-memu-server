@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -29,9 +29,11 @@ from memu.app.memorize import estimate_memorize_context_load
 from memu.app.settings import MemorizeConfig
 from memu.database.models import MemoryCategory
 from memu.app.graph import (
+    ChatMemorySourceRole,
+    ChatMemoryType,
     MemoryCitationConflictError,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app import procedural as _procedural
 from app.config import (
@@ -207,6 +209,14 @@ class AtomicManualMemoryRequest(BaseModel):
     user_id: str
     soul_id: str
     text: str
+
+
+class AtomicChatMemoryRequest(AtomicManualMemoryRequest):
+    model_config = ConfigDict(extra="forbid")
+
+    memory_type: ChatMemoryType
+    source_role: ChatMemorySourceRole | None = None
+    day: str | None = Field(default=None, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 
 class AtomicPromptLogRequest(BaseModel):
@@ -881,7 +891,9 @@ async def _trace_requests(request: Request, call_next):
             or soul_write is not None
         ):
             scope = request.query_params
-            if path == "/integration/atomic/memories" or (soul_write and request.method != "DELETE"):
+            if path in {"/integration/atomic/memories", "/integration/atomic/memories/from-chat"} or (
+                soul_write and request.method != "DELETE"
+            ):
                 try:
                     body = await request.json()
                 except ValueError:
@@ -3627,14 +3639,35 @@ _graph_routes.register_graph_routes(app, get_service=lambda payload: _get_servic
 
 @app.post("/integration/atomic/memories", operation_id="atomic_create_memory", tags=["integration"])
 async def atomic_create_memory(payload: AtomicManualMemoryRequest):
+    scope = _atomic_memory_creation_scope(payload)
+    svc = _get_service_from_payload({"user": scope})
+    try:
+        return await svc.graph_create_manual_memory(payload.text, where=scope)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _atomic_memory_creation_scope(payload: AtomicManualMemoryRequest) -> dict[str, str]:
     uid = payload.user_id.strip()
     sid = payload.soul_id.strip()
     if not uid or not sid:
         raise HTTPException(status_code=400, detail="user_id and soul_id are required")
-    scope = {"user_id": uid, "soul_id": sid}
+    return {"user_id": uid, "soul_id": sid}
+
+
+@app.post("/integration/atomic/memories/from-chat", operation_id="atomic_create_memory_from_chat", status_code=201, tags=["integration"])
+async def atomic_create_memory_from_chat(payload: AtomicChatMemoryRequest):
+    scope = _atomic_memory_creation_scope(payload)
+    try:
+        day = date.fromisoformat(payload.day) if payload.day is not None else None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="day must be a valid YYYY-MM-DD date") from exc
     svc = _get_service_from_payload({"user": scope})
     try:
-        return await svc.graph_create_manual_memory(payload.text, where=scope)
+        return await svc.graph_create_chat_memory(
+            payload.text, where=scope, memory_type=payload.memory_type,
+            source_role=payload.source_role, day=day,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
