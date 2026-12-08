@@ -1,5 +1,6 @@
 import asyncio
 from copy import deepcopy
+from datetime import datetime
 from types import SimpleNamespace
 
 import httpx
@@ -146,13 +147,25 @@ async def test_chat_memory_creation_reread_and_review(gate, monkeypatch):
             **SCOPE, "text": "Blue glass refracts light.", "memory_type": "knowledge", "day": "2024-02-29",
         })
         assert misplaced_date.status_code == 400
-        out_of_range_day = await client.post(f"{route}/from-chat", json={
+        # A valid ISO day need not be representable as a local datetime on this platform.
+        try:
+            earliest_local = datetime.min.astimezone()
+        except (ValueError, OverflowError, OSError):
+            earliest_local = None
+        earliest = await client.post(f"{route}/from-chat", json={
             **SCOPE, "text": "The regatta began.", "memory_type": "episode", "day": "0001-01-01",
         })
-        assert out_of_range_day.status_code == 400
+        pending_ids = {created["id"]}
+        if earliest_local is None:
+            assert earliest.status_code == 400
+            assert earliest.json()["detail"] == "day cannot be represented in local time"
+        else:
+            assert earliest.status_code == 201
+            assert earliest.json()["happened_at"] == earliest_local.isoformat()
+            pending_ids.add(earliest.json()["id"])
         pending = await client.get("/pending", params=SCOPE)
-        assert [row["id"] for row in pending.json()["items"]] == [created["id"]]
-        assert "previous_summary" not in pending.json()["items"][0]
+        assert {row["id"] for row in pending.json()["items"]} == pending_ids
+        assert all("previous_summary" not in row for row in pending.json()["items"])
         other = await client.get(f"/memory/{created['id']}", params={**SCOPE, "soul_id": "OtherSoul"})
         assert other.status_code == 404
     assert svc._get_database().memory_item_repo.list_items(SCOPE)[created["memory_id"]].source_role == "peer"

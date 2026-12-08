@@ -2079,7 +2079,7 @@ def test_recall_is_sitting_scoped_read_only_compact_and_unlocked(
         "ok": True,
         "context": (
             "Dossiers:\n[Fictional Places] A remembered coast.\n\n"
-            "Memories:\nKey: [profile] what's said or declared\n"
+            "Memories:\nKey: [profile] what someone says about themselves\n"
             "- [profile] The lighthouse keeper preferred cedar tea."
         ),
         "retrieve_ms": 123,

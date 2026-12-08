@@ -249,11 +249,11 @@ def build_conversations_block(
 
 
 _MEMORY_TYPE_LEGEND = {
-    "profile": "what's said or declared",
-    "behavior": "what someone does",
-    "social": "dynamics between people",
-    "knowledge": "what you've learned",
-    "episode": "episodic memory",
+    "profile": "what someone says about themselves",
+    "behavior": "how a being acts; observed, not stated",
+    "social": "dynamics between beings",
+    "knowledge": "a world fact",
+    "episode": "a mini-story",
 }
 
 

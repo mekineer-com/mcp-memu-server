@@ -879,7 +879,7 @@ def test_build_turn_prompt_memory_key_includes_episode_when_present() -> None:
         intentions_active=[],
     )
 
-    assert "Key: [profile] what's said or declared · [episode] episodic memory" in prompt
+    assert "Key: [profile] what someone says about themselves · [episode] a mini-story" in prompt
 
 
 def test_build_turn_prompt_renders_apimw_subconscious_insight_under_working_thoughts() -> None:
