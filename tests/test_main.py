@@ -7132,9 +7132,10 @@ def test_memory_graph_item_endpoint_uses_scoped_service(monkeypatch: pytest.Monk
     calls: dict[str, object] = {}
 
     class _Svc:
-        def graph_memory(self, item_id, *, where):
+        def graph_memory(self, item_id, *, where, include_ignored_mentions):
             calls["item_id"] = item_id
             calls["where"] = where
+            calls["ignored"] = include_ignored_mentions
             return {"id": item_id}
 
     def _fake_service(payload, **_kwargs):
@@ -7146,6 +7147,9 @@ def test_memory_graph_item_endpoint_uses_scoped_service(monkeypatch: pytest.Monk
     out = asyncio.run(_route_endpoint("memory_graph_item")(item_id="memory:m1", user_id="u", soul_id="s"))
 
     assert out == {"id": "memory:m1"}
+    assert calls["ignored"] is False
+    asyncio.run(_route_endpoint("memory_graph_item")("memory:m1", "u", "s", include_ignored_mentions=True))
+    assert calls["ignored"] is True
     assert calls["payload"] == {"user": {"user_id": "u", "soul_id": "s"}}
     assert calls["where"] == {"user_id": "u", "soul_id": "s"}
 
@@ -7207,7 +7211,7 @@ def test_memory_graph_category_detail_includes_summary_revision(monkeypatch: pyt
     con.close()
 
     service = SimpleNamespace(
-        graph_memory=lambda _item_id, *, where: {"id": "category:c1", "summary": "shown"}
+        graph_memory=lambda _item_id, **_: {"id": "category:c1", "summary": "shown"}
     )
     monkeypatch.setattr(main, "_get_service_from_payload", lambda _payload, **_kwargs: service)
     monkeypatch.setattr(main, "_sqlite_current_path", lambda _uid, _sid: path)

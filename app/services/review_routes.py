@@ -28,6 +28,7 @@ def register_review_routes(
         item_id: str,
         user_id: str,
         soul_id: str,
+        include_ignored_mentions: bool = False,
     ):
         uid = str(user_id or "").strip()
         sid = str(soul_id or "").strip()
@@ -35,7 +36,7 @@ def register_review_routes(
             raise HTTPException(status_code=400, detail="user_id and soul_id are required")
         scope = {"user_id": uid, "soul_id": sid}
         svc = get_service({"user": scope})
-        item = svc.graph_memory(item_id, where=scope)
+        item = svc.graph_memory(item_id, where=scope, include_ignored_mentions=include_ignored_mentions)
         if item is None:
             raise HTTPException(status_code=404, detail="memory not found")
         if item_id.startswith("category:"):
