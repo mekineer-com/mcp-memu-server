@@ -424,7 +424,7 @@ def register_review_routes(
         sid = str(soul_id or "").strip()
         if not uid or not sid:
             raise HTTPException(status_code=400, detail="user_id and soul_id are required")
-        snapshot = _category_snapshot(payload, allow_receipt=attached)
+        snapshot = _category_snapshot(payload, allow_receipt=True)
         scope = {"user_id": uid, "soul_id": sid}
         svc = get_service({"user": scope})
         raw_category_id = category_id.removeprefix("category:")

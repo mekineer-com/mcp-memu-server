@@ -425,7 +425,7 @@ async def test_chat_dossier_receipt_chains_across_filing_but_not_records(monkeyp
     assert saved["summaries_revision"] == 4 and saved["summary"] == "## unlabeled\nFollowing filing"
     assert service.graph_memory(a["id"], where=scope)["summary"] == "## unlabeled\nOwner edited A"
     owner = await edit(b["id"], **scope, payload={
-        "summary": "Owner correction", "summaries_revision": saved["summaries_revision"],
+        "summary": "Owner correction [M1]", "summaries_revision": saved["summaries_revision"],
         "displayed_title": saved["label"], "displayed_description": saved["description"] or "",
         "displayed_summary": saved["summary"],
     })
@@ -434,6 +434,15 @@ async def test_chat_dossier_receipt_chains_across_filing_but_not_records(monkeyp
             await edit(b["id"], **scope, payload={"summary": "Stale overwrite", "dossier_version": wrong})
         assert stale.value.status_code == 409
     assert service.graph_memory(b["id"], where=scope)["summary"] == owner["summary"]
+    detach = _route_endpoint("memory_graph_category_memory_detach")
+    for version, reason in ((receipt(saved), "changed"), (receipt(owner), "[M1]")):
+        with pytest.raises(HTTPException) as blocked:
+            await detach(b["id"], "m1", **scope, payload={"dossier_version": version})
+        assert blocked.value.status_code == 409
+        assert reason in blocked.value.detail
+    uncited = await edit(b["id"], **scope, payload={"summary": "No citation", "dossier_version": receipt(owner)})
+    detached = await detach(b["id"], "m1", **scope, payload={"dossier_version": receipt(uncited)})
+    assert receipt(detached) != receipt(uncited) and not detached["members"]
 
 
 def test_category_membership_caller_noop_does_not_commit(monkeypatch, tmp_path):
