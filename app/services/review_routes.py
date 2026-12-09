@@ -13,6 +13,8 @@ from memu.app.graph import DossierMembershipConflictError, MemoryCitationConflic
 from app.services import soul_state as _soul_state
 from app.services import soul_summaries as _soul_summaries
 
+CategorySnapshot = tuple[int, str, str, str] | str
+
 
 def register_review_routes(
     app: FastAPI,
@@ -89,7 +91,12 @@ def register_review_routes(
         return revision, displayed
 
 
-    def _category_snapshot(payload: Mapping[str, Any]) -> tuple[int, str, str, str]:
+    def _category_snapshot(payload: Mapping[str, Any], *, allow_receipt: bool = False) -> CategorySnapshot:
+        if allow_receipt and "dossier_version" in payload:
+            receipt = payload["dossier_version"]
+            if not isinstance(receipt, str) or not receipt or "summaries_revision" in payload:
+                raise HTTPException(status_code=400, detail="invalid dossier_version")
+            return receipt
         snapshot = _summary_snapshot(payload)
         fields = ("displayed_title", "displayed_description")
         if snapshot is None or any(not isinstance(payload.get(field), str) for field in fields):
@@ -114,9 +121,19 @@ def register_review_routes(
         return {**item, "summaries_revision": _soul_summaries.current_revision(con)}
 
 
-    @contextmanager
-    def _category_review_write(svc: Any, category_id: str, scope: dict[str, str], snapshot: tuple[int, str, str, str]):
+    def _review_category(svc: Any, category_id: str, scope: dict[str, str], snapshot: CategorySnapshot, *, session: Any = None):
         raw_id = category_id.removeprefix("category:")
+        current = svc.database.memory_category_repo.list_categories(
+            {**scope, "id": raw_id}, session=session,
+        ).get(raw_id)
+        if current is None:
+            raise HTTPException(status_code=404, detail="category not found")
+        if isinstance(snapshot, str) and snapshot != f"category:{current.id}@{current.updated_at.isoformat()}":
+            raise HTTPException(status_code=409, detail="Dossier changed; read it again with get_atom.")
+        return current
+
+    @contextmanager
+    def _category_review_write(svc: Any, category_id: str, scope: dict[str, str], snapshot: CategorySnapshot):
         session_cm = svc._sqlite_write_session(svc.database)
         if session_cm is None:
             raise RuntimeError("Category review requires SQLite")
@@ -128,22 +145,20 @@ def register_review_routes(
             try:
                 con.row_factory = sqlite3.Row
                 _soul_state.ensure_schema(con)
-                current = svc.database.memory_category_repo.list_categories(
-                    {**scope, "id": raw_id}, session=session,
-                ).get(raw_id)
-                if current is None:
-                    raise HTTPException(status_code=404, detail="category not found")
-                if (
-                    str(current.summary or current.description or "") != snapshot[1]
+                current = _review_category(svc, category_id, scope, snapshot, session=session)
+                displayed = str(current.summary or current.description or "")
+                if not isinstance(snapshot, str) and (
+                    displayed != snapshot[1]
                     or current.name != snapshot[2]
                     or (current.description or "") != snapshot[3]
                 ):
                     raise HTTPException(status_code=409, detail="summary_snapshot_stale")
                 try:
-                    revision = _soul_summaries.reserve_revision(con, snapshot[0])
+                    expected = _soul_summaries.current_revision(con) if isinstance(snapshot, str) else snapshot[0]
+                    revision = _soul_summaries.reserve_revision(con, expected)
                 except ValueError as exc:
                     raise HTTPException(status_code=409, detail="summary_snapshot_stale") from exc
-                yield session, revision
+                yield session, revision, displayed
                 con.row_factory = previous_row_factory
                 session.commit()
             except Exception:
@@ -363,15 +378,18 @@ def register_review_routes(
         if category_kind is not None and category_kind not in {"lore", "topic", "goal"}:
             raise HTTPException(status_code=400, detail="kind must be lore, topic, or goal")
         scope = {"user_id": uid, "soul_id": sid}
-        snapshot = _category_snapshot(payload)
+        snapshot = _category_snapshot(payload, allow_receipt=True)
         svc = get_service({"user": scope})
         try:
-            con, _ = _summary_db(uid, sid)
-            try:
-                if _soul_summaries.current_revision(con) != snapshot[0]:
-                    raise HTTPException(status_code=409, detail="summary_snapshot_stale")
-            finally:
-                con.close()
+            if isinstance(snapshot, str):
+                _review_category(svc, category_id, scope, snapshot)
+            else:
+                con, _ = _summary_db(uid, sid)
+                try:
+                    if _soul_summaries.current_revision(con) != snapshot[0]:
+                        raise HTTPException(status_code=409, detail="summary_snapshot_stale")
+                finally:
+                    con.close()
             # Avoid paying for an already-stale edit; the write still rechecks after embedding.
             prepared = await svc.prepare_graph_category_update(
                 category_id, summary=summary, title=title, description=description,
@@ -379,7 +397,7 @@ def register_review_routes(
                 edited_by=payload.get("edited_by") if isinstance(payload.get("edited_by"), str) else None,
                 approved=payload.get("approved") is True,
             )
-            with _category_review_write(svc, prepared["category_id"], scope, snapshot) as (session, revision):
+            with _category_review_write(svc, prepared["category_id"], scope, snapshot) as (session, revision, _):
                 category, journal = svc.write_graph_category_update(prepared, scope, session=session)
             item = svc.finish_category_review(category, scope, journal=journal)
         except DossierRevisionStaleError as exc:
@@ -406,16 +424,16 @@ def register_review_routes(
         sid = str(soul_id or "").strip()
         if not uid or not sid:
             raise HTTPException(status_code=400, detail="user_id and soul_id are required")
-        snapshot = _category_snapshot(payload)
+        snapshot = _category_snapshot(payload, allow_receipt=attached)
         scope = {"user_id": uid, "soul_id": sid}
         svc = get_service({"user": scope})
         raw_category_id = category_id.removeprefix("category:")
         raw_memory_id = memory_id.removeprefix("memory:")
         try:
-            with _category_review_write(svc, raw_category_id, scope, snapshot) as (session, revision):
+            with _category_review_write(svc, raw_category_id, scope, snapshot) as (session, revision, displayed):
                 category = svc.graph_set_category_membership(
                     raw_category_id, raw_memory_id, attached=attached,
-                    expected_displayed_summary=snapshot[1], where=scope, session=session,
+                    expected_displayed_summary=displayed, where=scope, session=session,
                 )
             item = svc.finish_category_review(category, scope, refresh_memberships=True)
         except (DossierRevisionStaleError, DossierMembershipConflictError) as exc:
@@ -479,7 +497,7 @@ def register_review_routes(
                 kind, raw_id = "category", kind
             if kind != "category" or not raw_id:
                 raise ValueError("only category approvals are supported")
-            with _category_review_write(svc, raw_id, scope, snapshot) as (session, revision):
+            with _category_review_write(svc, raw_id, scope, snapshot) as (session, revision, _):
                 category = svc.graph_approve_category(category_id, where=scope, session=session)
                 if category is None:
                     raise HTTPException(status_code=404, detail="category not found")

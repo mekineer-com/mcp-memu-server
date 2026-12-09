@@ -305,7 +305,7 @@ async def test_category_review_failure_rolls_back_prose_revision_and_cache(monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("competing", ["summary", "name"])
+@pytest.mark.parametrize("competing", ["summary", "name", "filing"])
 async def test_category_review_rejects_edit_during_embedding(monkeypatch, tmp_path, competing):
     scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
     service = _review_test_service(tmp_path, monkeypatch, scope)
@@ -321,22 +321,34 @@ async def test_category_review_rejects_edit_during_embedding(monkeypatch, tmp_pa
     monkeypatch.setattr(service, "_select_embedding_client", lambda _ctx: Embedder())
     monkeypatch.setattr(main, "_get_service_from_payload", lambda _payload, **_kwargs: service)
     payload = {"summary": "## Section\nEdited", "title": "Requested title"}
-    payload.update(displayed_summary="shown", displayed_title="Review", displayed_description="", summaries_revision=0)
+    if competing == "filing":
+        node = service.graph_memory("category:c1", where=scope)
+        payload["dossier_version"] = f"{node['id']}@{node['updated_at']}"
+    else:
+        payload.update(displayed_summary="shown", displayed_title="Review", displayed_description="", summaries_revision=0)
     task = asyncio.create_task(_route_endpoint("memory_graph_category_update")("c1", "TestOwner", "TestSoul", payload))
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
-        store.memory_category_repo.update_category(category_id="c1", **{competing: "Concurrent edit"})
+        if competing == "filing":
+            await _route_endpoint("memory_graph_category_memory_attach")(
+                "c1", "m1", **scope, payload={"dossier_version": payload["dossier_version"]},
+            )
+        else:
+            store.memory_category_repo.update_category(category_id="c1", **{competing: "Concurrent edit"})
         release.set()
         with pytest.raises(HTTPException) as error:
             await task
         assert error.value.status_code == 409
-        assert error.value.detail == "summary_snapshot_stale"
         saved = store.memory_category_repo.list_categories(scope)["c1"]
-        assert getattr(saved, competing) == "Concurrent edit"
+        if competing == "filing":
+            assert saved.summary == "shown" and saved.name == "Review"
+        else:
+            assert error.value.detail == "summary_snapshot_stale"
+            assert getattr(saved, competing) == "Concurrent edit"
         assert saved.approved_summary is None
         con = main._sqlite_connect(tmp_path / "soul.db")
         try:
-            assert con.execute("SELECT summaries_revision FROM soul_state").fetchone()[0] == 0
+            assert con.execute("SELECT summaries_revision FROM soul_state").fetchone()[0] == int(competing == "filing")
         finally:
             con.close()
     finally:
@@ -374,6 +386,38 @@ async def test_category_review_rejects_unseen_identity(monkeypatch, tmp_path, fi
     payload.update(displayed_title=f" {saved.name} ", displayed_description=f" {saved.description or ''} ", displayed_summary=" shown ")
     result = await endpoint(*args, payload)
     assert result["summaries_revision"] == 1
+
+
+@pytest.mark.asyncio
+async def test_chat_dossier_receipt_chains_across_filing_but_not_records(monkeypatch, tmp_path):
+    scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
+    service = _review_test_service(tmp_path, monkeypatch, scope)
+    store = service.database
+    monkeypatch.setattr(main, "_get_service_from_payload", lambda *_a, **_kw: service)
+    with store._sessions.session() as session:
+        session.add(store._sqla_models.MemoryCategory(id="c2", name="Other", description="", summary="Notes", kind="topic", **scope))
+        session.commit()
+
+    def receipt(node):
+        return f"{node['id']}@{node['updated_at']}"
+
+    a, b = [service.graph_memory(f"category:{cid}", where=scope) for cid in ("c1", "c2")]
+    edit = _route_endpoint("memory_graph_category_update")
+    attach = _route_endpoint("memory_graph_category_memory_attach")
+    await edit(a["id"], **scope, payload={"summary": "First edit", "dossier_version": receipt(a)})
+    filed = await attach(b["id"], "m1", **scope, payload={"dossier_version": receipt(b)})
+    assert filed["summaries_revision"] == 2 and receipt(filed) != receipt(b)
+    saved = await edit(b["id"], **scope, payload={"summary": "Following filing", "dossier_version": receipt(filed)})
+    owner = await edit(b["id"], **scope, payload={
+        "summary": "Owner correction", "summaries_revision": saved["summaries_revision"],
+        "displayed_title": saved["label"], "displayed_description": saved["description"] or "",
+        "displayed_summary": saved["summary"],
+    })
+    for wrong in (receipt(saved), f"{a['id']}@{owner['updated_at']}"):
+        with pytest.raises(HTTPException) as stale:
+            await edit(b["id"], **scope, payload={"summary": "Stale overwrite", "dossier_version": wrong})
+        assert stale.value.status_code == 409
+    assert service.graph_memory(b["id"], where=scope)["summary"] == owner["summary"]
 
 
 def test_category_membership_caller_noop_does_not_commit(monkeypatch, tmp_path):
