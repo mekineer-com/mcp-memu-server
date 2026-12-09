@@ -404,10 +404,26 @@ async def test_chat_dossier_receipt_chains_across_filing_but_not_records(monkeyp
     a, b = [service.graph_memory(f"category:{cid}", where=scope) for cid in ("c1", "c2")]
     edit = _route_endpoint("memory_graph_category_update")
     attach = _route_endpoint("memory_graph_category_memory_attach")
-    await edit(a["id"], **scope, payload={"summary": "First edit", "dossier_version": receipt(a)})
+    a = await edit(a["id"], **scope, payload={"summary": "First edit", "dossier_version": receipt(a)})
     filed = await attach(b["id"], "m1", **scope, payload={"dossier_version": receipt(b)})
     assert filed["summaries_revision"] == 2 and receipt(filed) != receipt(b)
-    saved = await edit(b["id"], **scope, payload={"summary": "Following filing", "dossier_version": receipt(filed)})
+    class InterleavedEmbedder:
+        async def embed(self, _texts):
+            # Commit a human edit to A after B's receipt check but before B's transaction.
+            updated = await edit(a["id"], **scope, payload={
+                "summary": "Owner edited A", "summaries_revision": filed["summaries_revision"],
+                "displayed_title": a["label"], "displayed_description": a["description"],
+                "displayed_summary": a["summary"],
+            })
+            assert updated["summaries_revision"] == 3
+            return [[0.0, 1.0]]
+
+    monkeypatch.setattr(service, "_select_embedding_client", lambda _ctx: InterleavedEmbedder())
+    saved = await edit(b["id"], **scope, payload={
+        "summary": "Following filing", "title": "New title", "dossier_version": receipt(filed),
+    })
+    assert saved["summaries_revision"] == 4 and saved["summary"] == "## unlabeled\nFollowing filing"
+    assert service.graph_memory(a["id"], where=scope)["summary"] == "## unlabeled\nOwner edited A"
     owner = await edit(b["id"], **scope, payload={
         "summary": "Owner correction", "summaries_revision": saved["summaries_revision"],
         "displayed_title": saved["label"], "displayed_description": saved["description"] or "",
