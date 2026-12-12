@@ -327,12 +327,10 @@ async def _apimw_synthesize(
 
 
 async def _apimw_persist(
-    svc: Any,
     *,
     result_json: dict[str, Any],
     items_by_id: dict[str, dict[str, Any]],
     id_map: dict[str, str],
-    scope: dict[str, str],
     conversation_id: str,
     user_id: str,
     soul_id: str,
@@ -402,25 +400,6 @@ async def _apimw_persist(
             _m()._clear_background_error_if_apimw_owned(conversation_id, soul_id=soul_id, user_id=user_id)
         except Exception:
             _m().logger.exception("failed to clear APImw background error state for %s", conversation_id)
-
-    if subconscious_insight:
-        try:
-            sc_embedding = (await svc.embed([subconscious_insight], profile="embedding"))[0]
-            async with _m()._retrieve_scope_lock(user_id, soul_id):
-                if not _apimw_current(user_id, soul_id, conversation_id, database_identity):
-                    return
-                svc.database.memory_item_repo.create_item(
-                    resource_id=None,
-                    memory_type="subconscious",
-                    source_role="soul",
-                    summary=subconscious_insight,
-                    embedding=sc_embedding,
-                    extra={"apimw_subconscious_insight": True},
-                    user_data={"user_id": user_id, "soul_id": soul_id, "conversation_id": conversation_id},
-                    conversation_id=conversation_id,
-                )
-        except Exception:
-            _m().logger.warning("failed to persist subconscious memory item", exc_info=True)
 
 
 async def _run_apimw(
@@ -534,11 +513,9 @@ async def _run_apimw(
             return
 
         await _m()._apimw_persist(
-            svc,
             result_json=result_json,
             items_by_id=items_by_id,
             id_map=apimw_id_map,
-            scope=scope,
             conversation_id=conversation_id,
             user_id=user_id,
             soul_id=soul_id,

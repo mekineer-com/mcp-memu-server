@@ -9,7 +9,7 @@ import pytest
 
 from app import main
 from tests import AnchorService, SavedBatchService
-from app.services import apimw, conversation_sources, souls
+from app.services import apimw, conversation_sources
 from app import procedural
 from fastapi import HTTPException
 from memu.app.retrieve import RetrieveMixin
@@ -115,81 +115,36 @@ def test_prior_context_normalizes_identifiers_without_mutating_input():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["unchanged", "consume", "failure", "cancel", "replace", "reset", "retire", "paused", "before_start", "stale_prior"])
-async def test_apimw_embedding_wait_preserves_replies_and_publication(monkeypatch, change):
+@pytest.mark.parametrize("change", ["unchanged", "replace", "stale_prior", "paused", "retire"])
+async def test_apimw_publishes_only_to_current_state(change):
     scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
     cid = "chat:apimw-concurrent"
-    monkeypatch.setattr(main, "_MEMORIZE_LOCKS", {})
     main._write_conversation_state(cid, **scope, updates={"prior_context": [{"id": "old"}],
         "last_background_error": "apimw_failed: old", "last_background_error_at": "2026-01-01T00:00:00Z"})
     path = main._sqlite_current_path(**scope)
     identity = apimw._apimw_database_identity(path)
-    entered, release = asyncio.Event(), asyncio.Event()
-    items = []
-    async def embed(*_a, **_kw):
-        entered.set()
-        await release.wait()
-        if change == "failure":
-            raise RuntimeError("Fictional embedding failure")
-        return [[0.1, 0.2]]
-    svc = SimpleNamespace(embed=embed, database=SimpleNamespace(
-        memory_item_repo=SimpleNamespace(create_item=lambda **kwargs: items.append(kwargs))))
-    def state():
-        return main._load_turn_state_and_soul_card(cid, **scope)[0]
-    def replace():
+    if change == "replace":
         path.rename(path.with_suffix(".old"))
         main._write_conversation_state(cid, **scope, updates={"apimw_subconscious_insight": "New database note"})
-    kwargs = dict(svc=svc, result_json={"subconscious_insight": "Fictional quiet signal"},
-                  items_by_id={}, id_map={}, scope=scope, conversation_id=cid,
-                  **scope, expected_prior_context=[{"id": "old"}], database_identity=identity)
-    if change in {"before_start", "stale_prior"}:
-        if change == "before_start":
-            replace()
-        else:
-            main._write_conversation_state(cid, **scope, updates={"prior_context": [{"id": "new"}]})
-        before = state()
-        await main._apimw_persist(**kwargs)
-        assert not entered.is_set() and items == [] and state() == before
-        return
-    task = asyncio.create_task(main._apimw_persist(**kwargs))
-    try:
-        await asyncio.wait_for(entered.wait(), 2)
-        lock = main._get_memorize_lock(main._memorize_lock_key(**scope))
-        await asyncio.wait_for(lock.acquire(), 1)
-        try:
-            assert state()["apimw_subconscious_insight"] == "[subconscious] Fictional quiet signal"
-            assert state()["last_background_error"] is None and items == []
-            if change == "replace":
-                replace()
-            elif change == "reset":
-                souls.reset_soul_db(path, path.with_suffix(".bak-reset"))
-            else:
-                updates = {"memory_cache": ["Concurrent reply"], "last_background_error": "apimw_failed: newer",
-                           "last_background_error_at": "2026-01-02T00:00:00Z"}
-                if change in {"consume", "cancel"}:
-                    updates.update(prior_context=None, apimw_subconscious_insight=None)
-                if change == "paused":
-                    updates["memorize_failure"] = {"conversation_id": cid, "paused": True,
-                        "targets": {}, "error": "Fictional Memorize failure"}
-                main._write_conversation_state(cid, **scope, updates=updates)
-                if change == "retire":
-                    conversation_sources.retire_sillytavern_source(
-                        storage_dir=main._get_storage_dir(main._CONFIG), conversation_id=cid, **scope)
-        finally:
-            lock.release()
-        before = state()
-        if change == "cancel":
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        else:
-            release.set()
-            await task
-        assert state() == before
-        assert len(items) == (change in {"unchanged", "consume"})
-    finally:
-        release.set()
-        await asyncio.gather(task, return_exceptions=True)
+    elif change == "stale_prior":
+        main._write_conversation_state(cid, **scope, updates={"prior_context": [{"id": "new"}]})
+    elif change == "paused":
+        main._write_conversation_state(cid, **scope, updates={"memorize_failure": {
+            "conversation_id": cid, "paused": True, "targets": {}, "error": "Fictional Memorize failure"}})
+    elif change == "retire":
+        conversation_sources.retire_sillytavern_source(
+            storage_dir=main._get_storage_dir(main._CONFIG), conversation_id=cid, **scope)
+
+    before = main._load_turn_state_and_soul_card(cid, **scope)[0]
+    await main._apimw_persist(result_json={"subconscious_insight": "Fictional quiet signal"},
+        items_by_id={}, id_map={}, conversation_id=cid, **scope,
+        expected_prior_context=[{"id": "old"}], database_identity=identity)
+    after = main._load_turn_state_and_soul_card(cid, **scope)[0]
+    if change == "unchanged":
+        assert after["apimw_subconscious_insight"] == "[subconscious] Fictional quiet signal"
+        assert after["last_background_error"] is None
+    else:
+        assert after == before
 
 
 @pytest.mark.asyncio
@@ -273,9 +228,9 @@ async def test_st_apimw_captures_srmm_and_reflection_with_admission_top_k(monkey
     cid = "integrity:fictional-apimw"
     monkeypatch.setattr(main, "_APIMW_INFLIGHT", set())
     entered, release = asyncio.Event(), asyncio.Event()
-    services, calls, persisted = [], [], []
+    services, calls = [], []
     resource_reads, embedded = [], []
-    path = main._sqlite_current_path(**scope)
+    main._write_conversation_state(cid, **scope, updates={})
     monkeypatch.setitem(main._CONFIG, "claude_code", cli)
     monkeypatch.setitem(main._CONFIG, "apimw_test_model", "captured")
     monkeypatch.setattr(main, "_apimw_memory_count_from_cfg", lambda cfg: cfg["apimw_test_k"])
@@ -295,7 +250,7 @@ async def test_st_apimw_captures_srmm_and_reflection_with_admission_top_k(monkey
             self._resource_caption_embedding_cache = {}
             self._select_embedding_client = lambda _context: self
 
-        async def embed(self, texts):
+        async def embed(self, texts, **kwargs):
             embedded.append(texts)
             return [[1.0, 0.0] for _ in texts]
 
@@ -307,7 +262,7 @@ async def test_st_apimw_captures_srmm_and_reflection_with_admission_top_k(monkey
 
         async def chat(self, prompt, **kwargs):
             calls.append((self, kwargs))
-            return '{"prior_context":[],"subconscious_insight":null}'
+            return '{"prior_context":[],"subconscious_insight":"A quiet signal."}'
 
     def construct(payload, *, operation=None):
         assert operation in {"retrieve", "other_reply" if self_turn else "st_reply"}
@@ -353,15 +308,9 @@ async def test_st_apimw_captures_srmm_and_reflection_with_admission_top_k(monkey
         await service._rag_recall_resources(state, None)
         return {"result": service._rag_build_context(state, None)["response"]}
 
-    async def persist(service, **kwargs):
-        assert kwargs["database_identity"] == apimw._apimw_database_identity(path)
-        persisted.append(service)
-
     monkeypatch.setattr(main, "_get_service_from_payload", construct)
     monkeypatch.setattr(main, "_run_retrieve", retrieve)
-    monkeypatch.setattr(main, "_apimw_persist", persist)
     monkeypatch.setattr(main, "_apimw_cadence_due", lambda *_args: True)
-    monkeypatch.setattr(main, "_load_turn_state_and_soul_card", lambda *_a, **_kw: ({"intentions_active": [], "memory_cache": []}, None, path))
     monkeypatch.setattr(main, "_current_history_for_ai", lambda _cid, _uid, _sid, history, _state, **_kw: history)
     monkeypatch.setattr(main, "_load_cross_tail_for_ai", lambda **_kw: [])
     monkeypatch.setattr(main, "_soul_activity_pause", lambda *_args: None)
@@ -389,7 +338,8 @@ async def test_st_apimw_captures_srmm_and_reflection_with_admission_top_k(monkey
     assert services[1]._claude_code is (cli if self_turn else False)
     assert calls[0][0] is services[1] and calls[0][1]["profile"] is None
     assert [service.model for service in services] == ["captured", "captured"]
-    assert persisted == [services[1]]
+    state = main._load_turn_state_and_soul_card(cid, **scope)[0]
+    assert state["apimw_subconscious_insight"] == "[subconscious] A quiet signal."
     assert payload == original
     assert not main._APIMW_INFLIGHT
     assert resource_reads == []

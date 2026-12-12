@@ -389,11 +389,10 @@ are not guessed back onto a reply.
 APImw `_turn_launch_apimw` uses an owner/Soul/conversation in-flight marker and
 captures the database generation before task launch. Completion or failed startup
 releases only that marker; the existing Soul-wide turn cadence is unchanged.
-`_apimw_persist` publishes valid context and `apimw_subconscious_insight` under a
-short Soul lock, then embeds outside it. Archival item creation and error writes
-recheck that generation, retirement and pause state; consumed insights are never
-restored by archival completion. State and item commits remain independent, so
-embedding failure/cancellation can leave published state without an archival item.
+`_apimw_persist` checks the database generation, retirement, pause state and
+prior context under the Soul lock. It queues the insight in working thoughts
+until a successful turn clears it. APImw does not embed the insight or create
+a memory item for review. Existing archived insights remain unchanged.
 
 `conversations.prior_context` holds the ordered pending selection as JSON
 references, not finished memory prose. APImw retains selected IDs, optional graph

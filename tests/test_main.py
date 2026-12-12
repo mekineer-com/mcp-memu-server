@@ -7988,7 +7988,6 @@ async def test_apimw_persist_remaps_numbered_prior_context_ids(monkeypatch: pyte
     monkeypatch.setattr(main, "_write_conversation_state", _fake_write_conversation_state)
 
     await main._apimw_persist(
-        svc=SimpleNamespace(),
         result_json={"prior_context": ["1", "missing", "mem_raw", "2", "1", "3"]},
         items_by_id={
             "mem_one": {"id": "mem_one", "memory_type": "profile", "summary": "TestOwner likes continuity.",
@@ -7998,7 +7997,6 @@ async def test_apimw_persist_remaps_numbered_prior_context_ids(monkeypatch: pyte
             "procedure": {"id": "procedure", "memory_type": "procedural", "domain": "mental_health", "summary": "Curated guidance"},
         },
         id_map={"1": "mem_one", "2": "mem_two", "3": "procedure"},
-        scope={"user_id": "u", "soul_id": "s"},
         conversation_id="c",
         user_id="u",
         soul_id="s",
@@ -8017,7 +8015,6 @@ async def test_apimw_persist_remaps_numbered_prior_context_ids(monkeypatch: pyte
 @pytest.mark.parametrize("message", ["remember the quiet signal", "x" * 500])
 async def test_apimw_persist_writes_one_shot_subconscious_insight(monkeypatch: pytest.MonkeyPatch, message):
     captured_updates: dict[str, object] = {}
-    captured_item: dict[str, object] = {}
 
     monkeypatch.setattr(
         main,
@@ -8026,41 +8023,22 @@ async def test_apimw_persist_writes_one_shot_subconscious_insight(monkeypatch: p
     )
 
     def _fake_write_conversation_state(conversation_id: str, soul_id: str, user_id: str, updates: dict[str, object]):
+        assert conversation_id == "whatsapp:group:test-group@g.us"
         captured_updates.update(updates)
         return {"conversation_id": conversation_id, **updates}, Path("/tmp/fake.json")
 
     monkeypatch.setattr(main, "_write_conversation_state", _fake_write_conversation_state)
 
-    async def _embed(texts: list[str], profile: str) -> list[list[float]]:
-        assert texts == [message]
-        assert profile == "embedding"
-        return [[0.1, 0.2]]
-
-    def _create_item(**kwargs):
-        captured_item.update(kwargs)
-        return SimpleNamespace(id="subconscious_1")
-
     await main._apimw_persist(
-        svc=SimpleNamespace(
-            embed=_embed,
-            database=SimpleNamespace(memory_item_repo=SimpleNamespace(create_item=_create_item)),
-        ),
         result_json={"subconscious_insight": message},
         items_by_id={},
         id_map={},
-        scope={"user_id": "u", "soul_id": "s"},
         conversation_id="whatsapp:group:test-group@g.us:test-sender@lid",
         user_id="u",
         soul_id="s",
     )
 
-    assert captured_updates["apimw_subconscious_insight"] == f"[subconscious] {message}"
-    assert captured_item["memory_type"] == "subconscious"
-    assert captured_item["summary"] == message
-    assert captured_item["embedding"] == [0.1, 0.2]
-    assert captured_item["extra"] == {"apimw_subconscious_insight": True}
-    assert captured_item["conversation_id"] == "whatsapp:group:test-group@g.us"
-    assert captured_item["user_data"]["conversation_id"] == "whatsapp:group:test-group@g.us"
+    assert captured_updates == {"apimw_subconscious_insight": f"[subconscious] {message}"}
 
 
 @pytest.mark.asyncio
@@ -8155,11 +8133,9 @@ async def test_apimw_persist_skips_when_prior_context_changed(monkeypatch: pytes
     )
 
     await main._apimw_persist(
-        svc=SimpleNamespace(),
         result_json={"prior_context": ["mem_one"], "subconscious_insight": "notice this"},
         items_by_id={"mem_one": {"id": "mem_one", "memory_type": "profile", "summary": "Marcos likes continuity."}},
         id_map={},
-        scope={"user_id": "u", "soul_id": "s"},
         conversation_id="c",
         user_id="u",
         soul_id="s",
