@@ -7226,7 +7226,7 @@ def test_memory_graph_item_update_endpoint_uses_scoped_service(monkeypatch: pyte
 
     class _Svc:
         async def graph_update_memory_summary(
-            self, item_id, *, summary, day, where, edited_by, approved, expected_summary
+            self, item_id, *, summary, day, memory_type, where, edited_by, approved, expected_summary
         ):
             calls["item_id"] = item_id
             calls["summary"] = summary

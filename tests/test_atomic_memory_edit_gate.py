@@ -193,6 +193,12 @@ async def test_memory_days_create_correct_clear_and_edit_together(gate, monkeypa
             url = f"/memory/{created['id']}"
             snapshot = {"displayed_summary": created["summary"]}
             embeddings.clear()
+            for invalid in (None, "reflection", "invalid"):
+                assert (await client.patch(url, params=SCOPE, json={**snapshot, "memory_type": invalid})).is_error
+            result = (await client.patch(url, params=SCOPE, json={**snapshot, "memory_type": "knowledge"})).raise_for_status().json()
+            assert result["memory_type"] == "knowledge"
+            for key in ("source_role", "speaker_id", "speaker_label", "happened_at", "approved_at", "memory_ref"):
+                assert result[key] == created[key]
             for day in ("2020-02-30", "9999-01-01", "20200229", ""):
                 assert (await client.patch(url, params=SCOPE, json={**snapshot, "day": day})).status_code == 422
             for day in ("2021-01-01", None):
@@ -204,8 +210,8 @@ async def test_memory_days_create_correct_clear_and_edit_together(gate, monkeypa
             assert all("previous_summary" not in row for row in (await client.get("/pending", params=SCOPE)).json()["items"]
                        if row["id"] == created["id"])
             saved = (await client.patch(url, params=SCOPE, json={**snapshot, "day": "2022-01-02",
-                "summary": "New wording.", "approved": True})).raise_for_status().json()
-            assert saved["approved_at"] and saved["summary"] == "New wording."
+                "summary": "New wording.", "memory_type": "social", "approved": True})).raise_for_status().json()
+            assert saved["approved_at"] and saved["summary"] == "New wording." and saved["memory_type"] == "social"
             assert saved["happened_at"][:10] == "2022-01-02" and embeddings == ["New wording."]
             assert (await client.patch(url, params=SCOPE, json={**snapshot, "day": None})).status_code == 409
             assert (await client.get(url, params=SCOPE)).json() == saved
