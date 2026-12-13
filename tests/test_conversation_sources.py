@@ -286,34 +286,6 @@ def test_registered_import_split_survives_source_update_and_filters_live_reads(t
     assert [row["content"] for row in automatic["conversation"]] == [row["content"] for row in payload["conversation"]]
 
 
-def test_atomic_snapshot_blank_speakers_fall_back_to_scope_names(tmp_path: Path) -> None:
-    conversation_sources.persist_atomic_history_snapshot(
-        storage_dir=tmp_path,
-        user_id="Marcos",
-        soul_id="Siri",
-        conversation_id="chat:atomic-one",
-        chat_name="Atomic",
-        history=[
-            {"role": "user", "content": "hello"},
-            {"role": "assistant", "content": "hi"},
-        ],
-    )
-
-    rows = conversation_sources.load_atomic_tail(
-        storage_dir=tmp_path,
-        user_id="Marcos",
-        soul_id="Siri",
-        conversation_id="chat:atomic-one",
-        since_cursor=-1,
-        recent_fallback_messages=0,
-    )
-
-    assert [(row["role"], row["speaker"]) for row in rows] == [
-        ("user", "Marcos"),
-        ("assistant", "Siri"),
-    ]
-
-
 def test_mentra_snapshot_uses_sequence_cursor_and_honest_record_labels(tmp_path: Path) -> None:
     existing_paths = set(tmp_path.iterdir())
     assert conversation_sources.load_mentra_history_snapshot(

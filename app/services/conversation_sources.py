@@ -23,7 +23,6 @@ _ST_SNAPSHOT_FILE = "latest_history.json"
 MENTRA_CONVERSATION_ID = "mentra:iris"
 _CHAT_SNAPSHOT_DIRS = {
     "sillytavern": "st_chats",
-    "atomic": "atomic_chats",
     "mentra": "transcripts",
     "replika": "replika_chats",
 }
@@ -1089,26 +1088,6 @@ def persist_sillytavern_history_snapshot(
     )
 
 
-def persist_atomic_history_snapshot(
-    *,
-    storage_dir: Path,
-    user_id: str,
-    soul_id: str,
-    conversation_id: str,
-    history: list[dict[str, Any]],
-    chat_name: str | None = None,
-) -> None:
-    persist_chat_history_snapshot(
-        storage_dir=storage_dir,
-        user_id=user_id,
-        soul_id=soul_id,
-        conversation_id=conversation_id,
-        history=history,
-        chat_name=chat_name,
-        source_label="atomic",
-    )
-
-
 def persist_mentra_history_snapshot(
     *,
     storage_dir: Path,
@@ -1247,7 +1226,7 @@ def load_chat_snapshot_tail(
             continue
         role = str(item.get("role") or "").strip() or "unknown"
         speaker = str(item.get("name") or "").strip()
-        if source_label in {"atomic", "mentra"} and not speaker:
+        if source_label == "mentra" and not speaker:
             if role == "user":
                 speaker = user_id
             elif role in {"assistant", "soul"}:
@@ -1326,28 +1305,6 @@ def load_sillytavern_tail(
         since_cursor=since_cursor,
         recent_fallback_messages=recent_fallback_messages,
         source_label="sillytavern",
-        import_state=import_state,
-    )
-
-
-def load_atomic_tail(
-    *,
-    storage_dir: Path,
-    user_id: str,
-    soul_id: str,
-    conversation_id: str,
-    since_cursor: int,
-    recent_fallback_messages: int,
-    import_state: dict[str, Any] | None = None,
-) -> list[dict[str, Any]]:
-    return load_chat_snapshot_tail(
-        storage_dir=storage_dir,
-        user_id=user_id,
-        soul_id=soul_id,
-        conversation_id=conversation_id,
-        since_cursor=since_cursor,
-        recent_fallback_messages=recent_fallback_messages,
-        source_label="atomic",
         import_state=import_state,
     )
 

@@ -419,21 +419,21 @@ async def test_real_import_completion_memorizes_current_messages_across_chats(tm
         await tasks()
         assert len(calls) == 2 and main._soul_activity_pause(**scoped) is None
 
-        competing = "atomic:competing"
+        competing = "chat:competing"
         main._write_conversation_state(competing, **scoped, updates={})
         storage = main._get_storage_dir(main._CONFIG)
         history = [{"role": "user", "content": "Pending competing chat", "received_at": "2026-01-02T12:00:00Z"}]
-        conversation_sources.persist_atomic_history_snapshot(storage_dir=storage, **scoped,
+        conversation_sources.persist_sillytavern_history_snapshot(storage_dir=storage, **scoped,
             conversation_id=competing, history=history)
         snapshot = conversation_sources._chat_snapshot_path(storage_dir=storage, **scoped,
-            conversation_id=competing, source_label="atomic")
+            conversation_id=competing, source_label="sillytavern")
         snapshot.unlink()
         main._write_conversation_state(chat["conversation_id"], **scoped, updates={"import_ordinary_waiting": trigger})
         tasks = main.BackgroundTasks()
         await main.retry_memorize(**scoped, background_tasks=tasks)
         await tasks()
         assert len(calls) == 2 and main._soul_import_state(**scoped)[1]["ordinary_waiting"] == trigger
-        conversation_sources.persist_atomic_history_snapshot(storage_dir=storage, **scoped,
+        conversation_sources.persist_sillytavern_history_snapshot(storage_dir=storage, **scoped,
             conversation_id=competing, history=history)
         tasks = main.BackgroundTasks()
         await main.retry_memorize(**scoped, background_tasks=tasks)
@@ -466,14 +466,14 @@ async def test_consolidation_retry_reconciles_completed_import_wait(tmp_path, mo
             {"role": "user", "content": "Remaining fictional story", "received_at": "2026-01-03T12:00:00Z"}],
     )
     if outcome == "missing_source":
-        competing = "atomic:missing"
+        competing = "chat:missing"
         main._write_conversation_state(competing, **scoped, updates={})
         storage = main._get_storage_dir(main._CONFIG)
-        conversation_sources.persist_atomic_history_snapshot(storage_dir=storage, **scoped,
+        conversation_sources.persist_sillytavern_history_snapshot(storage_dir=storage, **scoped,
             conversation_id=competing, history=[{"role": "user", "content": "Missing fictional story",
                                                 "received_at": "2026-01-03T13:00:00Z"}])
         snapshot = conversation_sources._chat_snapshot_path(storage_dir=storage, **scoped,
-            conversation_id=competing, source_label="atomic")
+            conversation_id=competing, source_label="sillytavern")
     extracts, releases, runs = [], [], []
     class Service(SavedBatchService):
         async def extract(self, **kwargs):

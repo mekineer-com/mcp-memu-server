@@ -218,7 +218,7 @@ async def _noop_run(**kwargs) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cid", ["integrity:memory-settings", "atomic:memory-settings"])
+@pytest.mark.parametrize("cid", ["integrity:memory-settings", "activity:dm:TestSoul"])
 @pytest.mark.parametrize("admitted,public", [(False, False), (True, False), (False, True)])
 async def test_saved_memory_uses_canonical_operation_without_dropping_policy(monkeypatch, cid, admitted, public):
     payload = _make_stub_payload("TestOwner", "TestSoul", cid)
@@ -236,7 +236,7 @@ async def test_saved_memory_uses_canonical_operation_without_dropping_policy(mon
             await main_module._memorize_owned(payload, BackgroundTasks(), True, admitted=admitted)
     assert boundary.value.status_code == 418
     assert len(captured) == 1
-    assert captured[0][1] == (None if public and cid.startswith("atomic:") else "memorize")
+    assert captured[0][1] == (None if public and cid.startswith("activity:") else "memorize")
     for key in ("llm_profiles", "claude_code", "memorize_config", "retrieve_config"):
         assert captured[0][0][key] == payload[key]
 

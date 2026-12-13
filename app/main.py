@@ -2770,7 +2770,9 @@ async def _memorize_owned(payload: dict[str, Any], background_tasks: BackgroundT
     safe["user"] = {**(safe.get("user") or {}), "user_id": uid, "soul_id": sid}
     marker = _memorize_lock_key(uid, sid)
     source = _message_log.derive_source_label(_extract_conversation_id(safe))
-    if source not in {"whatsapp:dm", "whatsapp:group", "sillytavern", "atomic", "mentra", "replika", "import", "activity"}:
+    # A failed cross-chat job can still be keyed by an old Atomic sitting.
+    recovery_anchor = source == "atomic" and (retry or import_handoff) and safe.get("_cross_memorize")
+    if not recovery_anchor and source not in {"whatsapp:dm", "whatsapp:group", "sillytavern", "mentra", "replika", "import", "activity"}:
         if admitted and not batch_owned:
             await _finish_memorize_claim(marker, False)
         raise HTTPException(status_code=400, detail="Memorize requires a saved chat source with a supported history reader")
@@ -2859,7 +2861,7 @@ def _memorize_targets_complete(user_id: str, soul_id: str, targets: dict[str, An
         con.row_factory = sqlite3.Row
         _sqlite_ensure_conversation_state_schema(con)
         for cid, target in targets.items():
-            if target.get("memory_producing") is False:
+            if target.get("memory_producing") is False or _message_log.derive_source_label(cid) == "atomic":
                 continue
             row = _conversation_state_row(con, cid, user_id=user_id, soul_id=soul_id)
             if row is None:
@@ -5151,18 +5153,9 @@ async def atomic_session_start(req: AtomicSessionStartRequest):
             soul_id=soul_id,
             user_id=uid,
             updates={
-                "memorize_chat": True,
                 "atomic_session_started_at": now_iso,
                 "atomic_session_ended_at": None,
             },
-        )
-        _conversation_sources.persist_atomic_history_snapshot(
-            storage_dir=_get_storage_dir(_CONFIG),
-            user_id=uid,
-            soul_id=soul_id,
-            conversation_id=conversation_id,
-            history=[],
-            chat_name="Atomic",
         )
 
     message = str(req.message or "").strip()
@@ -5193,46 +5186,23 @@ async def atomic_session_start(req: AtomicSessionStartRequest):
     }
 
 
-def _atomic_transcript_rows(transcript: list[dict[str, Any]], *, user_id: str, soul_id: str) -> list[dict[str, Any]]:
-    # Atomic excludes controls by saved identity; dialogue wording is not a control signal.
-    rows: list[dict[str, Any]] = []
-    for row in transcript or []:
-        if not isinstance(row, dict):
-            continue
+def _atomic_closeout(transcript: list[dict[str, Any]]) -> tuple[int, bool, datetime | None]:
+    # The deployed client sends dialogue for close-out checks; only its recap is history.
+    count = 0
+    roles = set()
+    latest = None
+    for row in transcript:
         role = str(row.get("role") or "").strip().lower()
-        if role == "system":
+        if not role or role in {"system", "tool"}:
             continue
-        if role == "tool":
+        if not str(row.get("content") or row.get("message") or "").strip():
             continue
-        content = str(row.get("content") or row.get("message") or "").strip()
-        if not role or not content:
-            continue
-        out = {
-            "role": "assistant" if role == "soul" else role,
-            "content": content,
-            "name": str(row.get("name") or row.get("speaker") or "").strip(),
-            "created_at": str(row.get("created_at") or row.get("received_at") or "").strip(),
-        }
-        if out["role"] == "assistant" and not out["name"]:
-            out["name"] = soul_id
-        elif out["role"] == "user" and not out["name"]:
-            out["name"] = user_id
-        rows.append(out)
-    return rows
-
-
-def _atomic_has_interchange(rows: list[dict[str, Any]]) -> bool:
-    roles = {str(row.get("role") or "").strip().lower() for row in rows}
-    return "user" in roles and "assistant" in roles
-
-
-def _atomic_latest_created_at(rows: list[dict[str, Any]]) -> datetime | None:
-    latest: datetime | None = None
-    for row in rows:
+        count += 1
+        roles.add("assistant" if role == "soul" else role)
         created_at = parse_iso_datetime(row.get("created_at") or row.get("received_at"))
         if created_at and (latest is None or created_at > latest):
             latest = created_at
-    return latest
+    return count, {"user", "assistant"} <= roles, latest
 
 
 @app.post("/integration/atomic/session_end", operation_id="atomic_session_end", tags=["integration"])
@@ -5246,25 +5216,16 @@ async def atomic_session_end(req: AtomicSessionEndRequest):
         raise HTTPException(status_code=400, detail="conversation_id must start with chat:atomic-")
 
     _atomic_chat.require_sitting_idle(sys.modules[__name__], conversation_id, user_id=uid, soul_id=soul_id, closeout=True)
-    rows = _atomic_transcript_rows(req.transcript, user_id=uid, soul_id=soul_id)
+    message_count, has_interchange, latest_created_at = _atomic_closeout(req.transcript)
     state_row, _, _ = _load_turn_state_and_soul_card(conversation_id, user_id=uid, soul_id=soul_id)
     ended_at = parse_iso_datetime(state_row.get("atomic_session_ended_at"))
-    latest_created_at = _atomic_latest_created_at(rows)
     if ended_at and (latest_created_at is None or latest_created_at <= ended_at):
         return {"ok": True, "status": "already_ended", "conversation_id": conversation_id}
 
     recap = str(req.activity_recap or "").strip()
-    if _atomic_has_interchange(rows) and not recap:
+    if has_interchange and not recap:
         raise HTTPException(status_code=400, detail="activity_recap is required when session has user/soul interchange")
 
-    _conversation_sources.persist_atomic_history_snapshot(
-        storage_dir=_get_storage_dir(_CONFIG),
-        user_id=uid,
-        soul_id=soul_id,
-        conversation_id=conversation_id,
-        history=rows,
-        chat_name="Atomic",
-    )
     ended_dt = datetime.now(UTC)
     if latest_created_at and latest_created_at > ended_dt:
         ended_dt = latest_created_at
@@ -5291,10 +5252,7 @@ async def atomic_session_end(req: AtomicSessionEndRequest):
                 conversation_id,
                 soul_id=soul_id,
                 user_id=uid,
-                updates={
-                    "memorize_chat": True,
-                    "atomic_session_ended_at": ended_at,
-                },
+                updates={"atomic_session_ended_at": ended_at},
                 connection=con,
             )
     finally:
@@ -5304,7 +5262,7 @@ async def atomic_session_end(req: AtomicSessionEndRequest):
         "status": "ended",
         "conversation_id": conversation_id,
         "activity_recorded": bool(recap),
-        "message_count": len(rows),
+        "message_count": message_count,
     }
 
 

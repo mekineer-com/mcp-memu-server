@@ -301,18 +301,20 @@ def test_atomic_profile_gates_only_paused_soul_before_returning_credentials(monk
 
 
 @pytest.mark.asyncio
-async def test_invalid_memorize_source_is_rejected_before_admission(monkeypatch):
+@pytest.mark.parametrize("cid", ["hermes:unsupported", "chat:atomic-old", "atomic:old"])
+async def test_invalid_memorize_source_is_rejected_before_admission(monkeypatch, cid):
     monkeypatch.setattr(main, "_safe_payload", lambda payload: payload)
     with pytest.raises(HTTPException) as error:
         await main.memorize({"user": {"user_id": "TestOwner", "soul_id": "TestSoul"}, "conversation": []}, BackgroundTasks(), True)
     assert error.value.status_code == 400
     assert error.value.detail == "conversation_id is required"
+    payload = {"user": {"user_id": "TestOwner", "soul_id": "TestSoul"}, "conversation_id": cid}
     with pytest.raises(HTTPException, match="supported history reader"):
-        await main.memorize({"user": {"user_id": "TestOwner", "soul_id": "TestSoul"}, "conversation_id": "hermes:unsupported"}, BackgroundTasks(), True)
+        await main.memorize(payload, BackgroundTasks(), True)
     marker = main._memorize_lock_key("TestOwner", "TestSoul")
     main._FORCED_MEMORIZE_INFLIGHT[marker] = False
     with pytest.raises(HTTPException, match="supported history reader"):
-        await main._memorize_admitted({"user": {"user_id": "TestOwner", "soul_id": "TestSoul"}, "conversation_id": "hermes:unsupported"}, BackgroundTasks(), True)
+        await main._memorize_admitted(payload, BackgroundTasks(), True)
     assert marker not in main._FORCED_MEMORIZE_INFLIGHT
 
 
@@ -496,16 +498,20 @@ async def test_cross_checkpoint_failure_retains_published_history_and_retry_uses
 
 
 @pytest.mark.asyncio
-async def test_retry_assembles_remaining_activity_under_original_owner(monkeypatch):
-    uid, sid, cid = "TestOwner", "TestSoul", "chat:activity-owner"
+@pytest.mark.parametrize("cid", ["chat:activity-owner", "chat:atomic-old"])
+async def test_retry_assembles_remaining_activity_under_original_owner(monkeypatch, cid):
+    uid, sid = "TestOwner", "TestSoul"
     main._write_conversation_state(cid, user_id=uid, soul_id=sid, updates={"digest_cursor": 0, "last_memorize_at": datetime.now(UTC).isoformat()})
-    main._conversation_sources.persist_sillytavern_history_snapshot(
-        storage_dir=main._get_storage_dir(main._CONFIG), user_id=uid, soul_id=sid, conversation_id=cid,
-        history=[{"role": "user", "content": "Already consumed"}],
-    )
-    main._record_activity_message(user_id=uid, soul_id=sid, recap="Completed a fictional task")
+    main._record_activity_message(user_id=uid, soul_id=sid, recap="Completed a fictional task", platform_name="Atomic")
     activity = main._activity_messages.activity_conversation_id(sid)
     targets = {activity: {"cursor": 1, "memory_producing": True}}
+    if cid == "chat:atomic-old":
+        targets[cid] = {"cursor": 9, "memory_producing": True}
+    else:
+        main._conversation_sources.persist_sillytavern_history_snapshot(
+            storage_dir=main._get_storage_dir(main._CONFIG), user_id=uid, soul_id=sid, conversation_id=cid,
+            history=[{"role": "user", "content": "Already consumed"}],
+        )
     main._write_conversation_state(cid, user_id=uid, soul_id=sid, updates={"memorize_failure": {
         "conversation_id": cid, "error": "Failed", "paused": True, "targets": targets,
     }})
@@ -1268,7 +1274,6 @@ async def test_paused_atomic_session_creates_no_state_or_snapshot(monkeypatch):
         "memorize_failure": {"conversation_id": "chat:failure", "error": "Failed", "paused": True, "targets": {}},
     })
     monkeypatch.setattr(main, "_write_conversation_state", lambda *_args, **_kwargs: pytest.fail("must not create a session"))
-    monkeypatch.setattr(main._conversation_sources, "persist_atomic_history_snapshot", lambda **_kwargs: pytest.fail("must not write history"))
     response = TestClient(main.app).post("/integration/atomic/session_start", json={
         "user_id": uid, "soul_id": sid, "conversation_id": "chat:atomic-test",
     })

@@ -402,16 +402,6 @@ def _load_tail_for_source_conversation(
             recent_fallback_messages=recent_fallback_messages,
             import_state=import_state,
         )
-    if source_label == "atomic":
-        return _conversation_sources.load_atomic_tail(
-            storage_dir=storage_dir,
-            user_id=user_id,
-            soul_id=soul_id,
-            conversation_id=conversation_id,
-            since_cursor=since_cursor,
-            recent_fallback_messages=recent_fallback_messages,
-            import_state=import_state,
-        )
     if source_label == "mentra":
         return _conversation_sources.load_mentra_tail(
             storage_dir=_conversation_sources.mentra_storage_dir(),
@@ -479,9 +469,13 @@ def _latest_saved_segment_display_ranges(
 def _source_memorize_policy(
     cid: str, row: Any, filing_policy: dict[str, bool] | None = None,
 ) -> bool | None:
+    # Atomic sittings are session state, not sources, even on Retry with an old policy.
+    source_label = _message_log.derive_source_label(cid)
+    if source_label == "atomic":
+        return None
     if filing_policy is not None and cid in filing_policy:
         return filing_policy[cid]
-    if _message_log.derive_source_label(cid).startswith("whatsapp:"):
+    if source_label.startswith("whatsapp:"):
         _, hermes_home, _, _ = _m()._resolve_cross_source_paths()
         routing, memorize = _conversation_sources.load_whatsapp_channel_settings(cid, hermes_home=hermes_home)
         return None if routing == "excluded" else memorize
@@ -543,6 +537,7 @@ def _load_cross_tail_from_sources(
         "last_display_segment_start_index, last_display_segment_end_index, last_display_segment_at, import_state "
         "FROM conversations"
     ).fetchall()
+    cursor_rows = [row for row in cursor_rows if _message_log.derive_source_label(row["conversation_id"]) != "atomic"]
     newest_display_at = max(
         (
             str(row["last_display_segment_at"] or "").strip()

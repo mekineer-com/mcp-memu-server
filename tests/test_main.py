@@ -996,11 +996,6 @@ async def test_atomic_session_start_returns_context_without_turn_contract(monkey
         "_write_conversation_state",
         lambda *_a, **kwargs: (state_writes.append(dict(kwargs.get("updates") or {})) or ({}, None)),
     )
-    monkeypatch.setattr(
-        main._conversation_sources,
-        "persist_atomic_history_snapshot",
-        lambda **_kwargs: None,
-    )
 
     captured: dict[str, Any] = {}
 
@@ -1034,7 +1029,7 @@ async def test_atomic_session_start_returns_context_without_turn_contract(monkey
 
     assert out["conversation_id"] == "chat:atomic-atomic-uuid"
     assert len(state_writes) == 1
-    assert state_writes[0]["memorize_chat"] is True
+    assert not (main._get_storage_dir(main._CONFIG) / "atomic_chats").exists()
     assert state_writes[0]["atomic_session_started_at"]
     assert state_writes[0]["atomic_session_ended_at"] is None
     snapshot = str(out["snapshot_text"])
@@ -1647,7 +1642,7 @@ def test_replika_snapshot_uses_shared_source_dispatch(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_atomic_session_end_records_primary_transcript_and_is_idempotent(
+async def test_atomic_session_end_records_only_recap_and_is_idempotent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1675,6 +1670,8 @@ async def test_atomic_session_end_records_primary_transcript_and_is_idempotent(
         ],
     )
 
+    with pytest.raises(HTTPException, match="activity_recap is required"):
+        await main.atomic_session_end(req.model_copy(update={"activity_recap": " "}))
     out = await main.atomic_session_end(req)
     again = await main.atomic_session_end(req)
 
@@ -1690,13 +1687,8 @@ async def test_atomic_session_end_records_primary_transcript_and_is_idempotent(
     finally:
         con.close()
     assert state is not None
-    assert state["memorize_chat"] is True
     assert state["atomic_session_ended_at"]
-    published = main._atomic_transcript_rows(req.transcript, user_id="u", soul_id="Echo")
-    assert [row["content"] for row in published] == [
-        "hello", "hi", "This Atomic session is ending. Write a recap of your activity is wording I want to discuss.",
-        "We discussed that quoted wording.",
-    ]
+    assert out["message_count"] == 4
     assert [(row["conversation_id"], row["content"]) for row in activity_rows] == [
         ("activity:dm:Atomic", "We reviewed memory summaries.")
     ]
@@ -1729,31 +1721,41 @@ async def test_atomic_session_end_records_primary_transcript_and_is_idempotent(
         ("activity:dm:Atomic", "We reviewed one more memory."),
     ]
 
-    tail = main._conversation_sources.load_atomic_tail(
-        storage_dir=storage_dir,
-        user_id="u",
-        soul_id="Echo",
-        conversation_id="chat:atomic-c1",
-        since_cursor=-1,
-        recent_fallback_messages=0,
-    )
-    assert [row["content"] for row in tail] == [*[row["content"] for row in published], "one more", "done"]
-    assert [row["speaker"] for row in tail[:2]] == ["u", "Echo"]
-    assert {row["source_label"] for row in tail} == {"atomic"}
-    con = main._sqlite_connect(db_path)
-    try:
+    assert later["message_count"] == 6
+    assert not (storage_dir / "atomic_chats").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snapshot", [None, "not json", '{"history":[{"role":"user","content":"Private dialogue"}]}'])
+async def test_atomic_legacy_history_cannot_affect_selection(snapshot):
+    scope = {"user_id": "TestOwner", "soul_id": "Birch"}
+    cid = "chat:atomic-old"
+    recap = "I reviewed the fictional garden plan."
+    main._record_activity_message(**scope, platform_name="Atomic", recap=recap)
+    before = await main.diag_memorize_pending(**scope)
+    main._write_conversation_state(cid, **scope, updates={"memorize_chat": True})
+    main._write_conversation_state("chat:atomic-off", **scope, updates={
+        "memorize_chat": False, "rolling_summary": "Private rolling summary",
+    })
+    if snapshot is not None:
+        directory, _, _ = main._memorize_endpoint.resolve_chat_storage_dir(
+            main._get_storage_dir(main._CONFIG) / "atomic_chats", "TestOwner", "Birch", cid)
+        directory.mkdir(parents=True)
+        (directory / "latest_history.json").write_text(snapshot)
+
+    after = await main.diag_memorize_pending(**scope)
+    assert after["source_warning"] is None
+    assert after["summed_unmemorized_tokens"] == before["summed_unmemorized_tokens"] > 0
+    with main._sqlite_connect(main._sqlite_current_path(**scope)) as con:
         con.row_factory = sqlite3.Row
-        tails = main._cross_history._load_cross_memorize_tails_from_sources(
-            con=con,
-            user_id="u",
-            soul_id="Echo",
-        )
-    finally:
-        con.close()
-    assert all(row["memorize_chat"] is True for row in tails["chat:atomic-c1"])
-    activity_tail = tails["activity:dm:Echo"]
-    assert {row["conversation_id"] for row in activity_tail} == {"activity:dm:Atomic"}
-    assert {row["source_conversation_id"] for row in activity_tail} == {"activity:dm:Echo"}
+        context = main._cross_history._load_cross_tail_with_activities_from_sources(con, **scope)
+        assert [(row["conversation_id"], row["content"]) for row in context] == [("activity:dm:Atomic", recap)]
+        assert not main._read_background_rolling_summaries_from_conversations(con)
+    failure = {"targets": {cid: {"cursor": 9}}, "filing_policy": {cid: True}}
+    payload = main._saved_memorize_payload(cid, **scope, failure=failure)
+    assert [row["content"] for row in payload["conversation"]] == [recap]
+    assert set(payload["_final_cursors"]) == {"activity:dm:Birch"}
+    assert main._memorize_targets_complete(**scope, targets=failure["targets"])
 
 
 @pytest.mark.asyncio
@@ -4611,7 +4613,7 @@ async def test_run_background_rollup_for_conversation_updates_summary_and_cursor
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source,cid", [("sillytavern", "chat:background"), ("atomic", "atomic:background"), ("replika", "replika:background")])
+@pytest.mark.parametrize("source,cid", [("sillytavern", "chat:background"), ("replika", "replika:background")])
 @pytest.mark.parametrize("imported", [False, True])
 @pytest.mark.parametrize("rolling,memorized", [(None, False), (None, True), (0, True), (2, True)])
 async def test_background_readers_share_native_sources_and_import_bounds(tmp_path, monkeypatch, source, cid, imported, rolling, memorized):
@@ -4898,6 +4900,7 @@ def test_load_cross_tail_from_sources_web_source_floors_latest_participant_only(
         con.execute(sql, ("whatsapp:dm:latest", 112, "checkpoint", 100, "2026-05-02", 105, 112, "2026-05-02"))
         con.execute(sql, ("whatsapp:dm:stale", 112, "checkpoint", 100, "2026-05-01", 105, 112, "2026-05-01"))
         con.execute(sql, ("whatsapp:dm:not-participant", 112, "checkpoint", 100, "2026-05-02", None, None, ""))
+        con.execute(sql, ("chat:atomic-old", 5, None, None, "2026-05-03", 1, 5, "2026-05-03"))
         con.commit()
 
         def _fake_resolve_source_cursor(cid: str, *_args: object, **_kwargs: object) -> tuple[int, int | None, bool]:
@@ -5767,8 +5770,12 @@ async def test_conversation_retrieve_owner_projection(monkeypatch, human_name, c
     assert captured["user_name"] == label
     assert captured["message"] == request["message"]
     prompt = out["turn_user_prompt"]
-    assert f"[{human_name}] owner history" in prompt
-    assert "[OtherPersona] guest history" in prompt
+    if cid.startswith("chat:atomic-"):
+        assert "owner history" not in prompt and "guest history" not in prompt
+        assert f"[{human_name}] [OtherName] current words" in prompt
+    else:
+        assert f"[{human_name}] owner history" in prompt
+        assert "[OtherPersona] guest history" in prompt
     if marker == "TestOwner":
         assert f"[{human_name}] [OtherName] current words" in prompt
     query = next(q for q in captured["queries"] if q["role"] == "user")
