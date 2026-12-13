@@ -148,7 +148,6 @@ mcp-memu-server/
 | `/clear` | POST | Delete memories in scope |
 | `/souls` | GET/POST | Discover or create canonical scoped soul databases; keyless private-network Mentra alias at `/integration/mentra/souls` |
 | `/souls/{soul_id}` | GET | Read immutable per-Soul human name without creating schema or a service; optional `include_narrative=true` adds a live WAL-aware narrative read. Shared Mentra alias |
-| `/integration/atomic/memories` | POST | Create one exact, approved human-authored `knowledge` memory for an owner+soul scope |
 | `/config` | GET/POST | Read or update runtime config; model patches merge mapping rows without erasing other settings, and mask nested provider credentials |
 | `/reload` | POST | Reload config from disk |
 | `/diag`, `/diag/calls`, `/diag/http`, `/diag/sqlite/*` | GET | Diagnostic pages. Read-only — never use for DB bootstrap. |

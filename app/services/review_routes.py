@@ -275,7 +275,7 @@ def register_review_routes(
         summary = payload.get("summary")
         if not uid or not sid:
             raise HTTPException(status_code=400, detail="user_id and soul_id are required")
-        if "summary" in payload or not {"day", "memory_type", "source_role"}.intersection(payload):
+        if "summary" in payload or not {"day", "memory_type", "source_role", "source_entity_id"}.intersection(payload):
             if not isinstance(summary, str) or not summary.strip():
                 raise HTTPException(status_code=400, detail="summary is required")
         if "memory_type" in payload and not isinstance(payload["memory_type"], str):

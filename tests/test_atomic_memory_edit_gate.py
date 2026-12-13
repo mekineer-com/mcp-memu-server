@@ -196,6 +196,9 @@ async def test_correct_memory_source_without_replacing_evidence(gate, monkeypatc
         assert named["source_role"] == "peer" and not named["entity_ids"]
         saved = (await edit(day="2024-02-29")).raise_for_status().json()
         assert saved["speaker_id"] == named["speaker_id"]
+        missing_role = await edit(source_entity_id=named["speaker_id"])
+        assert missing_role.status_code == 400
+        assert "requires a peer or entity role" in missing_role.json()["detail"]
         svc.graph_set_entity_ignored(first.id, ignored=True, where=SCOPE)
         for invalid in ({"source_role": "invalid"}, {"source_entity_id": named["speaker_id"]},
                         {"source_role": "soul", "source_entity_id": named["speaker_id"]},
