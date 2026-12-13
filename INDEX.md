@@ -136,7 +136,7 @@ mcp-memu-server/
 | `/soul-summary/{kind}` | PATCH | Journal and approve an Atomic manual correction with snapshot guard |
 | `/soul-summary/{kind}/approve` | POST | Approve the displayed soul-summary value with snapshot guard |
 | `/memory/{item_id}` | GET | Detail by atom ID or `memory-ref:M#`, including source role, speaker and dossier citations; chat curation may request retained ignored mentions |
-| `/memory/{item_id}` | PATCH | Edit wording, `memory_type` or `day` with `displayed_summary`. Omit unchanged fields, pass null to clear the day. Type/date alone preserve approval unless explicitly approved. |
+| `/memory/{item_id}` | PATCH | Edit wording, type, day or source with `displayed_summary`. Omit unchanged fields. Null clears `day` or `source_role`; include `source_entity_id` with peer/entity to keep or set a named speaker. Metadata alone preserves approval unless explicitly approved. |
 | `/memory/{item_id}/approve` | POST | Snapshot-guarded approval of the displayed memory value |
 | `/memory/{item_id}` | DELETE | Snapshot-guarded hard-delete with dependent cleanup (fts, edit_history, triples) |
 | `/memory/{item_id}/agent-removal` | DELETE | Same citation-checked delete, recording removed references for Approvals |

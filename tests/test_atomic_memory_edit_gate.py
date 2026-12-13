@@ -168,6 +168,51 @@ async def test_chat_memory_creation_reread_and_review(gate, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_correct_memory_source_without_replacing_evidence(gate, monkeypatch):
+    svc = main.MemoryService(
+        database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
+        user_config={"model": main.STUserModel},
+    )
+    monkeypatch.setattr(main, "_get_service_from_payload", lambda _: svc)
+    monkeypatch.setattr(svc, "_select_embedding_client", lambda _: pytest.fail("metadata edit embedded text"))
+    store = svc._get_database()
+    item = store.memory_item_repo.create_item(
+        memory_type="profile", summary="The harbor website lists the tides.", embedding=[0.1],
+        user_data=SCOPE, source_role="user", speaker_id="user:testowner", speaker_label="TestOwner",
+        source_message_ids=[7],
+    )
+    first, second = [store.entity_repo.create("Guide", "person", SCOPE) for _ in range(2)]
+    foreign = store.entity_repo.create("Guide", "person", {**SCOPE, "soul_id": "Elsewhere"})
+    url = f"/memory/memory:{item.id}"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+        async def edit(**fields):
+            return await client.patch(url, params=SCOPE, json={"displayed_summary": item.summary, **fields})
+
+        page = (await edit(memory_type="knowledge", source_role="environment")).raise_for_status().json()
+        assert page["memory_type"] == "knowledge" and page["source_role"] == "environment"
+        assert page["speaker_id"] is None and page["speaker_label"] is None
+        named = (await edit(source_role="peer", source_entity_id=f"entity:{second.id}")).raise_for_status().json()
+        assert named["speaker_id"] == f"entity:{second.id}" and named["speaker_label"] == "Guide"
+        assert named["source_role"] == "peer" and not named["entity_ids"]
+        saved = (await edit(day="2024-02-29")).raise_for_status().json()
+        assert saved["speaker_id"] == named["speaker_id"]
+        svc.graph_set_entity_ignored(first.id, ignored=True, where=SCOPE)
+        for invalid in ({"source_role": "invalid"}, {"source_entity_id": named["speaker_id"]},
+                        {"source_role": "soul", "source_entity_id": named["speaker_id"]},
+                        *({"source_role": "entity", "source_entity_id": id_} for id_ in
+                          ("Guide", "entity:gone", f"entity:{foreign.id}", f"entity:{first.id}"))):
+            assert (await edit(memory_type="profile", **invalid)).is_error
+        assert (await client.get(url, params=SCOPE)).json() == saved
+        for role in ("soul", "user", "entity", None):
+            result = (await edit(source_role=role)).raise_for_status().json()
+            label = SCOPE.get(f"{role}_id")
+            assert result["source_role"] == role and result["speaker_label"] == label
+            assert result["speaker_id"] == (f"{role}:{label.lower()}" if label else None)
+        assert result["memory_ref"] == item.memory_ref and result["approved_at"] is None
+        assert store.memory_item_repo.get_item(item.id).source_message_ids == [7]
+
+
+@pytest.mark.asyncio
 async def test_memory_days_create_correct_clear_and_edit_together(gate, monkeypatch):
     svc = main.MemoryService(
         database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},

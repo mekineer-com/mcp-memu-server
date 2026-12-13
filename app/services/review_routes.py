@@ -275,11 +275,13 @@ def register_review_routes(
         summary = payload.get("summary")
         if not uid or not sid:
             raise HTTPException(status_code=400, detail="user_id and soul_id are required")
-        if "summary" in payload or not ("day" in payload or "memory_type" in payload):
+        if "summary" in payload or not {"day", "memory_type", "source_role"}.intersection(payload):
             if not isinstance(summary, str) or not summary.strip():
                 raise HTTPException(status_code=400, detail="summary is required")
         if "memory_type" in payload and not isinstance(payload["memory_type"], str):
             raise HTTPException(status_code=422, detail="memory_type must be a string")
+        if "source_entity_id" in payload and not isinstance(payload["source_entity_id"], str):
+            raise HTTPException(status_code=422, detail="source_entity_id must be an entity: ID")
         day = memory_day(payload["day"]) if "day" in payload else ...
         displayed_summary = payload.get("displayed_summary")
         if not isinstance(displayed_summary, str):
@@ -291,6 +293,8 @@ def register_review_routes(
                 item_id,
                 summary=summary,
                 memory_type=payload.get("memory_type"),
+                source_role=payload.get("source_role", ...),
+                source_entity_id=payload.get("source_entity_id"),
                 day=day,
                 where=scope,
                 edited_by=payload.get("edited_by") if isinstance(payload.get("edited_by"), str) else None,
