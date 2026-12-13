@@ -7158,7 +7158,7 @@ def test_atomic_create_memory_endpoint_preserves_text_and_scope(monkeypatch: pyt
     calls: dict[str, object] = {}
 
     class _Svc:
-        async def graph_create_manual_memory(self, text, *, where):
+        async def graph_create_manual_memory(self, text, *, where, day):
             calls["text"] = text
             calls["where"] = where
             return {"id": "memory:m1", "summary": text}
@@ -7186,7 +7186,7 @@ def test_atomic_create_memory_endpoint_preserves_text_and_scope(monkeypatch: pyt
 
 def test_atomic_create_memory_endpoint_rejects_empty_text(monkeypatch: pytest.MonkeyPatch):
     class _Svc:
-        async def graph_create_manual_memory(self, _text, *, where):
+        async def graph_create_manual_memory(self, _text, *, where, day):
             raise ValueError("text is required")
 
     monkeypatch.setattr(main, "_get_service_from_payload", lambda _payload, **_kwargs: _Svc())
@@ -7226,7 +7226,7 @@ def test_memory_graph_item_update_endpoint_uses_scoped_service(monkeypatch: pyte
 
     class _Svc:
         async def graph_update_memory_summary(
-            self, item_id, *, summary, where, edited_by, approved, expected_summary
+            self, item_id, *, summary, day, where, edited_by, approved, expected_summary
         ):
             calls["item_id"] = item_id
             calls["summary"] = summary

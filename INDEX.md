@@ -106,8 +106,8 @@ mcp-memu-server/
 | `/integration/atomic/chat_profile` | GET | Scoped `api`/`claude_code` profile with required usable capacity; API settings include credentials (do not log). CLI metadata includes `admission_error` (empty when ready), without API settings. Helper refusal is enforced at model admission, not reads or saved-recap publication. Paused Soul returns 409. |
 | `/integration/atomic/prompt_log` | POST | Atomic prompt-log sink (writes to `mcp-memu-server.log` when `debug.log_prompts` enabled) |
 | `/integration/atomic/atoms` | GET | Paginated atom list with canonical dossier metadata; `category_id`/`tag_id` filter, `cursor` pagination |
-| `/integration/atomic/memories` | POST | Gated human creation: body `user_id`, `soul_id`, `text`; saves approved knowledge |
-| `/integration/atomic/memories/from-chat` | POST | Same gate and trusted scope/text, plus required `memory_type` (profile, behavior, social, knowledge, episode), optional `source_role` (soul, user, peer, entity, environment), and optional episode-only `day` (YYYY-MM-DD). Saves pending; returns the committed node with canonical `id` and stable `memory_ref`. Atomic owns replay and change publication. |
+| `/integration/atomic/memories` | POST | Gated human creation: body `user_id`, `soul_id`, `text`, optional `day` (YYYY-MM-DD, today or earlier); saves approved knowledge |
+| `/integration/atomic/memories/from-chat` | POST | Same gate and trusted scope/text, plus required `memory_type` (profile, behavior, social, knowledge, episode), optional `source_role` (soul, user, peer, entity, environment), and optional `day` for all five types. Saves pending; returns the committed node with canonical `id` and stable `memory_ref`. Atomic owns replay and change publication. |
 | `/integration/atomic/tags` | GET | Category/tag list with kind, activity state, and counts |
 | `/integration/atomic/entities` | GET/POST | Scoped entity list or create-always entity write |
 | `/integration/atomic/entities/{entity_id}` | GET/PATCH/DELETE | Scoped entity detail, stable-ID name/free-text-type/alias edit, or deletion with hidden-link cleanup in one transaction. Current mentions from active memories and identity/dossier/speaker safeguards still block deletion |
@@ -136,7 +136,7 @@ mcp-memu-server/
 | `/soul-summary/{kind}` | PATCH | Journal and approve an Atomic manual correction with snapshot guard |
 | `/soul-summary/{kind}/approve` | POST | Approve the displayed soul-summary value with snapshot guard |
 | `/memory/{item_id}` | GET | Detail by atom ID or `memory-ref:M#`, including dossier citations; chat curation may request retained ignored mentions |
-| `/memory/{item_id}` | PATCH | Snapshot-guarded memory edit (write-live, approve-later) |
+| `/memory/{item_id}` | PATCH | Edit wording and/or `day` with `displayed_summary`. Omit the day to preserve it, pass null to clear it. A date alone preserves approval unless explicitly approved. |
 | `/memory/{item_id}/approve` | POST | Snapshot-guarded approval of the displayed memory value |
 | `/memory/{item_id}` | DELETE | Snapshot-guarded hard-delete with dependent cleanup (fts, edit_history, triples) |
 | `/memory/{item_id}/agent-removal` | DELETE | Same citation-checked delete, recording removed references for Approvals |

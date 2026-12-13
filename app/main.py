@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -209,6 +209,7 @@ class AtomicManualMemoryRequest(BaseModel):
     user_id: str
     soul_id: str
     text: str
+    day: str | None = None
 
 
 class AtomicChatMemoryRequest(AtomicManualMemoryRequest):
@@ -216,7 +217,6 @@ class AtomicChatMemoryRequest(AtomicManualMemoryRequest):
 
     memory_type: ChatMemoryType
     source_role: ChatMemorySourceRole | None = None
-    day: str | None = Field(default=None, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 
 class AtomicPromptLogRequest(BaseModel):
@@ -3640,9 +3640,10 @@ _graph_routes.register_graph_routes(app, get_service=lambda payload: _get_servic
 @app.post("/integration/atomic/memories", operation_id="atomic_create_memory", tags=["integration"])
 async def atomic_create_memory(payload: AtomicManualMemoryRequest):
     scope = _atomic_memory_creation_scope(payload)
+    day = _review_routes.memory_day(payload.day)
     svc = _get_service_from_payload({"user": scope})
     try:
-        return await svc.graph_create_manual_memory(payload.text, where=scope)
+        return await svc.graph_create_manual_memory(payload.text, where=scope, day=day)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -3658,10 +3659,7 @@ def _atomic_memory_creation_scope(payload: AtomicManualMemoryRequest) -> dict[st
 @app.post("/integration/atomic/memories/from-chat", operation_id="atomic_create_memory_from_chat", status_code=201, tags=["integration"])
 async def atomic_create_memory_from_chat(payload: AtomicChatMemoryRequest):
     scope = _atomic_memory_creation_scope(payload)
-    try:
-        day = date.fromisoformat(payload.day) if payload.day is not None else None
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail="day must be a valid YYYY-MM-DD date") from exc
+    day = _review_routes.memory_day(payload.day)
     svc = _get_service_from_payload({"user": scope})
     try:
         return await svc.graph_create_chat_memory(

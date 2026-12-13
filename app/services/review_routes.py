@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,18 @@ from app.services import soul_state as _soul_state
 from app.services import soul_summaries as _soul_summaries
 
 CategorySnapshot = tuple[int, str, str, str] | str
+
+
+def memory_day(value: Any) -> date | None:
+    if value is None:
+        return None
+    try:
+        day = date.fromisoformat(value)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="day must be a valid YYYY-MM-DD date") from exc
+    if day.isoformat() != value or day > date.today():
+        raise HTTPException(status_code=422, detail="day must be YYYY-MM-DD, today or earlier")
+    return day
 
 
 def register_review_routes(
@@ -262,8 +275,10 @@ def register_review_routes(
         summary = payload.get("summary")
         if not uid or not sid:
             raise HTTPException(status_code=400, detail="user_id and soul_id are required")
-        if not isinstance(summary, str) or not summary.strip():
-            raise HTTPException(status_code=400, detail="summary is required")
+        if "summary" in payload or "day" not in payload:
+            if not isinstance(summary, str) or not summary.strip():
+                raise HTTPException(status_code=400, detail="summary is required")
+        day = memory_day(payload["day"]) if "day" in payload else ...
         displayed_summary = payload.get("displayed_summary")
         if not isinstance(displayed_summary, str):
             raise HTTPException(status_code=400, detail="displayed_summary is required")
@@ -273,6 +288,7 @@ def register_review_routes(
             item = await svc.graph_update_memory_summary(
                 item_id,
                 summary=summary,
+                day=day,
                 where=scope,
                 edited_by=payload.get("edited_by") if isinstance(payload.get("edited_by"), str) else None,
                 approved=payload.get("approved") is True,

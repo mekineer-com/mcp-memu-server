@@ -143,10 +143,6 @@ async def test_chat_memory_creation_reread_and_review(gate, monkeypatch):
         assert created["summary"] == "  At Cloud Harbor we watched the paper regatta.\n"
         assert created["memory_type"] == "episode"
         assert created["happened_at"].split("T")[0] == "2024-02-29"
-        misplaced_date = await client.post(f"{route}/from-chat", json={
-            **SCOPE, "text": "Blue glass refracts light.", "memory_type": "knowledge", "day": "2024-02-29",
-        })
-        assert misplaced_date.status_code == 400
         # A valid ISO day need not be representable as a local datetime on this platform.
         try:
             earliest_local = datetime.min.astimezone()
@@ -172,9 +168,54 @@ async def test_chat_memory_creation_reread_and_review(gate, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_memory_days_create_correct_clear_and_edit_together(gate, monkeypatch):
+    svc = main.MemoryService(
+        database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
+        user_config={"model": main.STUserModel},
+    )
+    embeddings = []
+
+    class Embedder:
+        async def embed(self, texts):
+            embeddings.extend(texts)
+            return [[0.4, 0.6] for _ in texts]
+
+    monkeypatch.setattr(svc, "_select_embedding_client", lambda _: Embedder())
+    monkeypatch.setattr(main, "_get_service_from_payload", lambda _: svc)
+    route = "/integration/atomic/memories"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+        for kind in (None, "episode", "profile", "knowledge", "social", "behavior"):
+            body = {**SCOPE, "text": f"  Fictional harbor {kind}.  ", "day": "2020-02-29"}
+            if kind:
+                body["memory_type"] = kind
+            created = (await client.post(f"{route}/from-chat" if kind else route, json=body)).raise_for_status().json()
+            assert created["happened_at"][:10] == body["day"]
+            url = f"/memory/{created['id']}"
+            snapshot = {"displayed_summary": created["summary"]}
+            embeddings.clear()
+            for day in ("2020-02-30", "9999-01-01", "20200229", ""):
+                assert (await client.patch(url, params=SCOPE, json={**snapshot, "day": day})).status_code == 422
+            for day in ("2021-01-01", None):
+                result = (await client.patch(url, params=SCOPE, json={**snapshot, "day": day})).raise_for_status().json()
+                assert (result["happened_at"] and result["happened_at"][:10]) == day
+                for key in ("summary", "approved_at", "memory_ref", "created_at"):
+                    assert result[key] == created[key]
+            assert not embeddings
+            assert all("previous_summary" not in row for row in (await client.get("/pending", params=SCOPE)).json()["items"]
+                       if row["id"] == created["id"])
+            saved = (await client.patch(url, params=SCOPE, json={**snapshot, "day": "2022-01-02",
+                "summary": "New wording.", "approved": True})).raise_for_status().json()
+            assert saved["approved_at"] and saved["summary"] == "New wording."
+            assert saved["happened_at"][:10] == "2022-01-02" and embeddings == ["New wording."]
+            assert (await client.patch(url, params=SCOPE, json={**snapshot, "day": None})).status_code == 409
+            assert (await client.get(url, params=SCOPE)).json() == saved
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fields", [
     {}, {"memory_type": "reflection"}, {"memory_type": "episode", "source_role": "assistant"},
     {"memory_type": "episode", "day": "2024-02-30"},
+    {"memory_type": "knowledge", "day": "9999-01-01"},
     {"memory_type": "episode", "day": "2024-02-29T00:00:00"},
     {"memory_type": "knowledge", "approved": True}, {"memory_type": "knowledge", "edited_by": "user"},
     {"memory_type": "knowledge", "where": {"soul_id": "OtherSoul"}},
@@ -214,7 +255,7 @@ async def test_edit_claim_blocks_jobs_and_releases_queued_work(gate, monkeypatch
     monkeypatch.setattr(main, "_schedule_auto_memorize", lambda payload, scope: queued.append((payload, scope)) or "launched")
     monkeypatch.setattr(main, "_safe_payload", deepcopy)
 
-    async def create(text, *, where):
+    async def create(text, *, where, day):
         assert where == SCOPE and text == "A fictional memory"
         entered.set()
         await release.wait()
