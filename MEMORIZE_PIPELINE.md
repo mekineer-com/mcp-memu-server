@@ -56,7 +56,7 @@ modality or client UI has identical admission and transaction behavior.
 | --- | --- | --- |
 | SillyTavern owns saved chat JSONL | `main.memorize` -> `conversation_sources.persist_sillytavern_history_snapshot` / `load_sillytavern_tail` | Scoped chat identity, original positions, full saved `source_message_count`, message role/name/time |
 | WhatsApp owns originals; Hermes Channels owns the local source projection and routing/Mem settings | `conversation_sources.load_whatsapp_web_source_tail`, `load_whatsapp_channel_settings`; assistant attribution uses saved Hermes source speakers | Stable message key plus web-source row position, owner/peer/Soul evidence, chat identity, active-since floor; routing is not Mem policy |
-| Atomic owns full chats | `main.atomic_session_end` -> `activity_messages` | Only the Soul's recap enters history. Sitting state is not a source, even on Retry. |
+| Atomic owns full chats and generates a preview summary before End | `main.atomic_session_end` -> `persist_chat_history_snapshot` and/or `activity_messages` | Selected dialogue retains scoped sitting identity and filtered row positions; a selected summary uses the activity cursor. Both are primary sources when selected. |
 | Iris supplies transcript events through Mentra ingress | `mentra_routes.mentra_transcripts_append` -> `persist_mentra_history_snapshot` / `load_mentra_tail` | Shared `mentra:iris` conversation, sitting/sequence evidence and saved event content; photo filing is a separate path |
 | OpenAlma/Echo owns imported chat storage | `conversation_sources.import_source_path`, `load_import_tail`; `import_routes.register_import_routes` | Stored positions, immutable historical/current classification, source day, scoped chat and fixed registered history bound |
 | MCP owns activity recaps | `activity_messages.record_activity_message` / `activity_message_rows`; callers include `free_turn._run_free_turn_chain` | One recap per completed free turn, not the underlying command/tool stream; activity row index is the checkpoint |
@@ -74,6 +74,15 @@ In `main.memorize`, ST snapshot publication precedes processing admission:
 `_memorize_owned`. Published source is not proof that extraction ran. Snapshot
 writes use `conversation_sources._write_chat_snapshot` (temporary file + replace).
 They are separate from memory-engine SQLite commits.
+
+Atomic End does not generate another summary. It writes selected dialogue to its
+scoped snapshot first, then commits the End marker, `atomic_send_conversation`
+and any selected summary in one SQLite transaction. Before commit the file is
+inert; Retry of End can replace it. After commit, replay cannot change the choice
+or duplicate the activity. Working context, the pending meter and Memorize
+(including saved-source Retry) all require that explicit dialogue marker, not
+the default `memorize_chat` flag or a captured Retry policy. Legacy snapshots
+are not backfilled. A committed dialogue target uses the normal digest checkpoint.
 
 Iris transcript publication saves the snapshot, then a scoped identity receipt
 under `transcripts/.published/`, before conversation state and acknowledgement.
@@ -137,7 +146,8 @@ valid explicit Soul choices remain trusted, including absent-person subjects.
 Reply entry validates identity selectors with the same resolver as retrieval,
 before reading a Soul or calling a provider. Anchor enrichment normalizes the
 identity-context role like the engine without changing caller-authored queries.
-Fixed Atomic/Iris context timing and intentional exclusions are unchanged.
+Atomic selects prior published sources at Start; End only publishes source data,
+without initiating a paid job. Iris context timing is unchanged.
 Iris working-state writes use the existing reply lock and recheck the sitting,
 pause and targeted intention text before saving. Intention preparation and lock
 admission share one 25-second

@@ -1724,6 +1724,75 @@ async def test_atomic_session_end_records_only_recap_and_is_idempotent(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("send_conversation,send_summary", [(False, True), (True, False), (True, True), (False, False)])
+async def test_atomic_end_choices_publish_selected_history_once(send_conversation, send_summary):
+    from httpx import ASGITransport, AsyncClient
+
+    scope = {"user_id": "Fictional Gardener", "soul_id": "Alder"}
+    cid = "chat:atomic-greenhouse"
+    recap = "We planned a greenhouse for the community garden."
+    dialogue = ["Let's build a greenhouse.", "We can start next spring."]
+    transcript = [
+        {"role": "system", "content": "internal instructions"},
+        {"role": "user", "content": dialogue[0], "created_at": "2026-01-01T09:00:00Z"},
+        {"role": "tool", "content": "internal tool result"},
+        {"role": "soul", "message": dialogue[1], "received_at": "2026-01-01T09:00:01Z"},
+    ]
+    request = {
+        **scope, "conversation_id": cid,
+        "send_conversation": send_conversation, "send_summary": send_summary,
+        **({"transcript": transcript} if send_conversation else {}),
+        **({"activity_recap": recap} if send_summary else {}),
+    }
+    expected = (dialogue if send_conversation else []) + ([recap] if send_summary else [])
+    async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://127.0.0.1") as client:
+        url = "/integration/atomic/session_end"
+        invalid = await client.post(url, json={**request, "send_conversation": "true"})
+        assert invalid.status_code == 422
+        if send_conversation and send_summary:
+            no_recap = await client.post(url, json={**request, "activity_recap": None})
+            assert no_recap.status_code == 400
+        assert (await client.post(url, json=request)).json()["status"] == "ended"
+        assert (await client.post(url, json=request)).json()["status"] == "already_ended"
+        conflicting = {
+            **request, "send_conversation": True, "send_summary": True,
+            "activity_recap": "Different summary",
+            "transcript": [{"role": "user", "content": "Different dialogue", "created_at": "2099-01-01T00:00:00Z"}],
+        }
+        assert (await client.post(url, json=conflicting)).json()["status"] == "already_ended"
+
+    context = main._cross_history._load_cross_tail_for_ai(**scope, conversation_id="chat:atomic-next")
+    assert sorted(row["content"] for row in context) == sorted(expected)
+    meter = await main.diag_memorize_pending(**scope)
+    assert meter["source_warning"] is None
+    assert meter["summed_unmemorized_tokens"] == main._estimate_tokens([{"content": text} for text in expected])
+    payload = main._saved_memorize_payload(cid, **scope)
+    assert sorted(row["content"] for row in (payload or {}).get("conversation", [])) == sorted(expected)
+    fresh = main._build_cross_conversation_payload(
+        "chat:st-greenhouse", scope["user_id"], scope["soul_id"], {}, [], -1, strict_sources=True,
+    )
+    assert sorted(row["content"] for row in (fresh or {}).get("conversation", [])) == sorted(expected)
+    cursors = (payload or {}).get("_final_cursors", {})
+    assert (cid in cursors) is send_conversation
+    assert ("activity:dm:Alder" in cursors) is send_summary
+    if send_conversation:
+        assert [(row["role"], row["source_conversation_index"]) for row in payload["conversation"]
+                if row["source_conversation_id"] == cid] == [("user", 0), ("assistant", 1)]
+        assert not main._memorize_targets_complete(**scope, targets={cid: cursors[cid]})
+        main._write_conversation_state(cid, **scope, updates={
+            "digest_cursor": cursors[cid]["cursor"], "last_memorize_at": "2026-01-02T00:00:00Z",
+        })
+        assert main._memorize_targets_complete(**scope, targets={cid: cursors[cid]})
+        remaining = main._saved_memorize_payload(cid, **scope)
+        assert cid not in (remaining or {}).get("_final_cursors", {})
+        other_scope = {**scope, "soul_id": "Cedar"}
+        assert not main._cross_history._load_cross_tail_for_ai(**other_scope, conversation_id="chat:atomic-next")
+        assert main._saved_memorize_payload(cid, **other_scope) is None
+    snapshot = main._get_storage_dir(main._CONFIG) / "atomic_chats"
+    assert snapshot.exists() is send_conversation
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("snapshot", [None, "not json", '{"history":[{"role":"user","content":"Private dialogue"}]}'])
 async def test_atomic_legacy_history_cannot_affect_selection(snapshot):
     scope = {"user_id": "TestOwner", "soul_id": "Birch"}
@@ -1757,30 +1826,29 @@ async def test_atomic_legacy_history_cannot_affect_selection(snapshot):
 
 
 @pytest.mark.asyncio
-async def test_atomic_session_end_rolls_back_recap_when_end_marker_fails(
-    tmp_path: Path,
+async def test_atomic_session_end_rolls_back_publication_when_end_marker_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    db_path = tmp_path / "Fictional Soul.db"
-    monkeypatch.setattr(main, "_sqlite_current_path", lambda *_a, **_k: db_path)
-    monkeypatch.setattr(main, "_get_storage_dir", lambda *_a, **_k: tmp_path / "resources")
     write_state = main._write_conversation_state
     req = main.AtomicSessionEndRequest(
         user_id="Fictional User",
         soul_id="Fictional Soul",
         conversation_id="chat:atomic-rollback",
+        send_conversation=True,
         activity_recap="I reviewed a fictional memory.",
         transcript=[
             {"role": "user", "content": "hello", "created_at": "2026-07-03T00:00:00+00:00"},
             {"role": "assistant", "content": "hi", "created_at": "2026-07-03T00:00:01+00:00"},
         ],
     )
+    scope = {"user_id": req.user_id, "soul_id": req.soul_id}
+    db_path = main._sqlite_current_path(**scope)
 
-    monkeypatch.setattr(
-        main,
-        "_write_conversation_state",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("marker failed")),
-    )
+    def fail_after_state_write(*args, **kwargs):
+        write_state(*args, **kwargs)
+        raise RuntimeError("marker failed")
+
+    monkeypatch.setattr(main, "_write_conversation_state", fail_after_state_write)
     with pytest.raises(RuntimeError, match="marker failed"):
         await main.atomic_session_end(req)
 
@@ -1789,6 +1857,10 @@ async def test_atomic_session_end_rolls_back_recap_when_end_marker_fails(
         assert con.execute("SELECT content FROM activity_messages").fetchall() == []
     finally:
         con.close()
+
+    assert list((main._get_storage_dir(main._CONFIG) / "atomic_chats").rglob("latest_history.json"))
+    assert not main._cross_history._load_cross_tail_for_ai(**scope, conversation_id="chat:atomic-next")
+    assert main._saved_memorize_payload(req.conversation_id, **scope) is None
 
     monkeypatch.setattr(main, "_write_conversation_state", write_state)
     assert (await main.atomic_session_end(req))["status"] == "ended"
@@ -1804,35 +1876,30 @@ async def test_atomic_session_end_rolls_back_recap_when_end_marker_fails(
     assert [row["content"] for row in activity_rows] == ["I reviewed a fictional memory."]
     assert state is not None
     assert state["atomic_session_ended_at"]
+    assert {row["content"] for row in main._saved_memorize_payload(req.conversation_id, **scope)["conversation"]} == {
+        "hello", "hi", "I reviewed a fictional memory.",
+    }
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("send_conversation,send_summary", [(False, True), (True, False), (True, True), (False, False)])
 async def test_atomic_session_end_skips_recap_for_empty_session(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    send_conversation: bool,
+    send_summary: bool,
 ) -> None:
-    db_path = tmp_path / "Echo.db"
-    monkeypatch.setattr(main, "_sqlite_current_path", lambda *_a, **_k: db_path)
-    monkeypatch.setattr(main, "_get_storage_dir", lambda *_a, **_k: tmp_path / "resources")
-
-    out = await main.atomic_session_end(
-        main.AtomicSessionEndRequest(
-            user_id="u",
-            soul_id="Echo",
-            conversation_id="chat:atomic-empty",
-            transcript=[],
-        )
+    req = main.AtomicSessionEndRequest(
+        user_id="Fictional User",
+        soul_id="Alder",
+        conversation_id="chat:atomic-empty",
+        send_conversation=send_conversation,
+        send_summary=send_summary,
+        activity_recap=None if send_summary else "Unchecked summary.",
     )
-
+    out = await main.atomic_session_end(req)
     assert out["status"] == "ended"
     assert out["activity_recorded"] is False
-    con = main._sqlite_connect(db_path)
-    try:
-        main._activity_messages.ensure_activity_messages_schema(con)
-        rows = con.execute("SELECT * FROM activity_messages").fetchall()
-    finally:
-        con.close()
-    assert rows == []
+    assert (await main.atomic_session_end(req))["status"] == "already_ended"
+    assert main._saved_memorize_payload(req.conversation_id, user_id=req.user_id, soul_id=req.soul_id) is None
 
 
 @pytest.mark.asyncio

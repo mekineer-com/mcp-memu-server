@@ -23,6 +23,7 @@ _ST_SNAPSHOT_FILE = "latest_history.json"
 MENTRA_CONVERSATION_ID = "mentra:iris"
 _CHAT_SNAPSHOT_DIRS = {
     "sillytavern": "st_chats",
+    "atomic": "atomic_chats",
     "mentra": "transcripts",
     "replika": "replika_chats",
 }
@@ -1211,6 +1212,10 @@ def load_chat_snapshot_tail(
         raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"{source_label} snapshot must be an object: {path}")
+    if source_label == "atomic" and (
+        raw.get("user_id"), raw.get("soul_id"), raw.get("conversation_id"), raw.get("source_label")
+    ) != (user_id, soul_id, conversation_id, source_label):
+        raise ValueError(f"Atomic snapshot identity mismatch: {path}")
     history = raw.get("history")
     if not isinstance(history, list):
         raise ValueError(f"{source_label} snapshot history must be a list: {path}")

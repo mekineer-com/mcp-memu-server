@@ -418,7 +418,7 @@ def _load_tail_for_source_conversation(
             since_cursor=since_cursor, recent_fallback_messages=recent_fallback_messages,
             include_floor_without_new=include_floor_without_new, import_state=import_state,
         )
-    if source_label == "replika":
+    if source_label in {"replika", "atomic"}:
         return _conversation_sources.load_chat_snapshot_tail(
             storage_dir=storage_dir,
             user_id=user_id,
@@ -426,7 +426,7 @@ def _load_tail_for_source_conversation(
             conversation_id=conversation_id,
             since_cursor=since_cursor,
             recent_fallback_messages=recent_fallback_messages,
-            source_label="replika",
+            source_label=source_label,
             include_floor_without_new=include_floor_without_new,
             import_state=import_state,
         )
@@ -469,10 +469,10 @@ def _latest_saved_segment_display_ranges(
 def _source_memorize_policy(
     cid: str, row: Any, filing_policy: dict[str, bool] | None = None,
 ) -> bool | None:
-    # Atomic sittings are session state, not sources, even on Retry with an old policy.
     source_label = _message_log.derive_source_label(cid)
     if source_label == "atomic":
-        return None
+        # Neither a legacy snapshot nor a captured Retry policy proves consent.
+        return True if "atomic_send_conversation" in row.keys() and row["atomic_send_conversation"] == 1 else None
     if filing_policy is not None and cid in filing_policy:
         return filing_policy[cid]
     if source_label.startswith("whatsapp:"):
@@ -531,13 +531,15 @@ def _load_cross_tail_from_sources(
     excluded_id = str(exclude_conversation_id or "").strip()
     excluded_key = _source_conversation_key(excluded_id)
     cursor_rows = con.execute(
-        "SELECT conversation_id, memorize_chat, digest_cursor, last_memorize_at, "
+        "SELECT conversation_id, memorize_chat, atomic_send_conversation, digest_cursor, last_memorize_at, "
         "digest_cursor_source_message_id, digest_cursor_ts, "
         "rolling_summary_cursor_id, rolling_summary_cursor_source_message_id, rolling_summary_cursor_ts, "
         "last_display_segment_start_index, last_display_segment_end_index, last_display_segment_at, import_state "
         "FROM conversations"
     ).fetchall()
-    cursor_rows = [row for row in cursor_rows if _message_log.derive_source_label(row["conversation_id"]) != "atomic"]
+    # An unselected sitting must not displace the most recent displayed segment.
+    cursor_rows = [row for row in cursor_rows if row["atomic_send_conversation"] == 1
+                   or _message_log.derive_source_label(row["conversation_id"]) != "atomic"]
     newest_display_at = max(
         (
             str(row["last_display_segment_at"] or "").strip()
@@ -904,7 +906,7 @@ def _load_cross_memorize_tails_from_sources(
     excluded_id = str(exclude_conversation_id or "").strip()
     rows = con.execute(
         "SELECT conversation_id, digest_cursor, digest_cursor_source_message_id, digest_cursor_ts, "
-        "last_memorize_at, memorize_chat, rolling_summary_cursor_id, "
+        "last_memorize_at, memorize_chat, atomic_send_conversation, rolling_summary_cursor_id, "
         "rolling_summary_cursor_source_message_id, rolling_summary_cursor_ts, import_state "
         "FROM conversations"
     ).fetchall()
@@ -992,7 +994,7 @@ def _read_background_rolling_summaries_from_conversations(
     filing_policy: dict[str, bool] | None = None,
 ) -> dict[str, dict[str, Any]]:
     rows = con.execute(
-        "SELECT conversation_id, user_id, soul_id, memorize_chat, rolling_summary, rolling_summary_updated_at "
+        "SELECT conversation_id, user_id, soul_id, memorize_chat, atomic_send_conversation, rolling_summary, rolling_summary_updated_at "
         "FROM conversations"
     ).fetchall()
     excluded_id = str(exclude_conversation_id or "").strip()
