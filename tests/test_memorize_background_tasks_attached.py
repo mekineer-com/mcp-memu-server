@@ -241,7 +241,7 @@ async def test_saved_memory_uses_canonical_operation_without_dropping_policy(mon
         assert captured[0][0][key] == payload[key]
 
 
-@pytest.mark.parametrize("cid", ["integrity:consolidation-settings", "atomic:consolidation-settings"])
+@pytest.mark.parametrize("cid", ["integrity:consolidation-settings", "activity:dm:TestSoul"])
 def test_saved_consolidation_uses_canonical_operation(monkeypatch, cid):
     payload = _make_stub_payload("TestOwner", "TestSoul", cid)
     main_module._write_conversation_state(cid, user_id="TestOwner", soul_id="TestSoul", updates={})
@@ -254,7 +254,7 @@ def test_saved_consolidation_uses_canonical_operation(monkeypatch, cid):
     monkeypatch.setattr(main_module, "_get_service_from_payload", select_service)
     monkeypatch.setattr(main_module, "_FORCED_MEMORIZE_INFLIGHT", {})
     assert main_module._consolidation_request_context(cid, payload)[-1] is service
-    assert captured[0][1] == (None if cid.startswith("atomic:") else "consolidation")
+    assert captured[0][1] == (None if cid.startswith("activity:") else "consolidation")
     assert captured[0][0]["llm_profiles"] == payload["llm_profiles"]
     assert captured[0][0]["claude_code"] is False
 

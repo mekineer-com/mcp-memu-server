@@ -1042,7 +1042,7 @@ async def test_atomic_session_start_returns_context_without_turn_contract(monkey
     assert "stale retrieved item" not in snapshot
     assert "Prior Context:" in snapshot
     assert "APImw memory line" in snapshot
-    assert "My Memory Map Conversations:" in snapshot
+    assert "My Memory Map Conversations:" not in snapshot
     assert "My Working Thoughts:" not in snapshot
     assert "My Intentions:" not in snapshot
     assert "Return STRICT JSON only" not in snapshot
@@ -1688,7 +1688,6 @@ async def test_atomic_session_end_records_only_recap_and_is_idempotent(
         con.close()
     assert state is not None
     assert state["atomic_session_ended_at"]
-    assert out["message_count"] == 4
     assert [(row["conversation_id"], row["content"]) for row in activity_rows] == [
         ("activity:dm:Atomic", "We reviewed memory summaries.")
     ]
@@ -1721,7 +1720,6 @@ async def test_atomic_session_end_records_only_recap_and_is_idempotent(
         ("activity:dm:Atomic", "We reviewed one more memory."),
     ]
 
-    assert later["message_count"] == 6
     assert not (storage_dir / "atomic_chats").exists()
 
 

@@ -197,7 +197,7 @@ groups do not walk person mappings. Captured Retry filing policy is unchanged.
   WhatsApp `full`/`listen_only` can each be Mem-on or Mem-off; `excluded` sources
   are skipped on fresh selection. A captured `filing_policy` overrides fresh policy
   during failure recovery.
-- **Activities:** saved recaps are already summaries, but
+- **Activities:** Atomic sitting and free-turn recaps are already summaries, but
   `activity_message_rows` marks them Mem-on. They participate in digest checkpoints
   and extraction without reconstructing tool streams or immediate free-turn
   Memorize. Mentra transcript selection is also always Mem-on at this baseline.

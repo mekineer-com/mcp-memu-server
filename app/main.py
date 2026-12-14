@@ -3855,8 +3855,6 @@ async def conversation_retrieve(
                     self_turn_directive=self_turn_directive,
                     background_context_rows=background_context_rows,
                 )
-                if not response_chat_history_for_ai.strip() and cid.startswith("chat:atomic-"):
-                    response_chat_history_for_ai = "My Memory Map Conversations:"
                 memory_cache = _normalize_memory_cache_impl(out.get("memory_cache"))
                 intentions_active = _validate_intentions(out.get("intentions_active"))
                 atomic_retrieve_rag = out.get("result")
@@ -5186,9 +5184,8 @@ async def atomic_session_start(req: AtomicSessionStartRequest):
     }
 
 
-def _atomic_closeout(transcript: list[dict[str, Any]]) -> tuple[int, bool, datetime | None]:
+def _atomic_closeout(transcript: list[dict[str, Any]]) -> tuple[bool, datetime | None]:
     # The deployed client sends dialogue for close-out checks; only its recap is history.
-    count = 0
     roles = set()
     latest = None
     for row in transcript:
@@ -5197,12 +5194,11 @@ def _atomic_closeout(transcript: list[dict[str, Any]]) -> tuple[int, bool, datet
             continue
         if not str(row.get("content") or row.get("message") or "").strip():
             continue
-        count += 1
         roles.add("assistant" if role == "soul" else role)
         created_at = parse_iso_datetime(row.get("created_at") or row.get("received_at"))
         if created_at and (latest is None or created_at > latest):
             latest = created_at
-    return count, {"user", "assistant"} <= roles, latest
+    return {"user", "assistant"} <= roles, latest
 
 
 @app.post("/integration/atomic/session_end", operation_id="atomic_session_end", tags=["integration"])
@@ -5216,7 +5212,7 @@ async def atomic_session_end(req: AtomicSessionEndRequest):
         raise HTTPException(status_code=400, detail="conversation_id must start with chat:atomic-")
 
     _atomic_chat.require_sitting_idle(sys.modules[__name__], conversation_id, user_id=uid, soul_id=soul_id, closeout=True)
-    message_count, has_interchange, latest_created_at = _atomic_closeout(req.transcript)
+    has_interchange, latest_created_at = _atomic_closeout(req.transcript)
     state_row, _, _ = _load_turn_state_and_soul_card(conversation_id, user_id=uid, soul_id=soul_id)
     ended_at = parse_iso_datetime(state_row.get("atomic_session_ended_at"))
     if ended_at and (latest_created_at is None or latest_created_at <= ended_at):
@@ -5262,7 +5258,6 @@ async def atomic_session_end(req: AtomicSessionEndRequest):
         "status": "ended",
         "conversation_id": conversation_id,
         "activity_recorded": bool(recap),
-        "message_count": message_count,
     }
 
 

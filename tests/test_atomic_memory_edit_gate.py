@@ -318,7 +318,7 @@ async def test_edit_claim_blocks_jobs_and_releases_queued_work(gate, monkeypatch
         return {"id": "m1"}
 
     monkeypatch.setattr(main, "_get_service_from_payload", lambda *_a, **_kw: SimpleNamespace(graph_create_manual_memory=create))
-    payload = {"conversation_id": "atomic:dm:TestSoul", "user": SCOPE, "conversation": []}
+    payload = {"conversation_id": "activity:dm:TestSoul", "user": SCOPE, "conversation": []}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
         task = asyncio.create_task(client.post("/integration/atomic/memories", json={**SCOPE, "text": "A fictional memory"}))
         try:
