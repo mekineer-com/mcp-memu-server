@@ -466,13 +466,17 @@ def _latest_saved_segment_display_ranges(
     return {}
 
 
+def _atomic_dialogue_selected(row: Any) -> bool:
+    # Neither a legacy snapshot nor a captured Retry policy proves consent.
+    return "atomic_send_conversation" in row.keys() and row["atomic_send_conversation"] == 1
+
+
 def _source_memorize_policy(
     cid: str, row: Any, filing_policy: dict[str, bool] | None = None,
 ) -> bool | None:
     source_label = _message_log.derive_source_label(cid)
     if source_label == "atomic":
-        # Neither a legacy snapshot nor a captured Retry policy proves consent.
-        return True if "atomic_send_conversation" in row.keys() and row["atomic_send_conversation"] == 1 else None
+        return True if _atomic_dialogue_selected(row) else None
     if filing_policy is not None and cid in filing_policy:
         return filing_policy[cid]
     if source_label.startswith("whatsapp:"):
@@ -538,8 +542,8 @@ def _load_cross_tail_from_sources(
         "FROM conversations"
     ).fetchall()
     # An unselected sitting must not displace the most recent displayed segment.
-    cursor_rows = [row for row in cursor_rows if row["atomic_send_conversation"] == 1
-                   or _message_log.derive_source_label(row["conversation_id"]) != "atomic"]
+    cursor_rows = [row for row in cursor_rows if _message_log.derive_source_label(row["conversation_id"]) != "atomic"
+                   or _atomic_dialogue_selected(row)]
     newest_display_at = max(
         (
             str(row["last_display_segment_at"] or "").strip()

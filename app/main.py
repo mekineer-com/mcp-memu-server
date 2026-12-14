@@ -2772,7 +2772,7 @@ async def _memorize_owned(payload: dict[str, Any], background_tasks: BackgroundT
     safe["user"] = {**(safe.get("user") or {}), "user_id": uid, "soul_id": sid}
     marker = _memorize_lock_key(uid, sid)
     source = _message_log.derive_source_label(_extract_conversation_id(safe))
-    # A failed cross-chat job can still be keyed by an old Atomic sitting.
+    # An Atomic sitting can own a cross-chat Retry, but cannot start Memorize.
     recovery_anchor = source == "atomic" and (retry or import_handoff) and safe.get("_cross_memorize")
     if not recovery_anchor and source not in {"whatsapp:dm", "whatsapp:group", "sillytavern", "mentra", "replika", "import", "activity"}:
         if admitted and not batch_owned:
@@ -2868,7 +2868,7 @@ def _memorize_targets_complete(user_id: str, soul_id: str, targets: dict[str, An
             row = _conversation_state_row(con, cid, user_id=user_id, soul_id=soul_id)
             if row is None:
                 continue
-            if _message_log.derive_source_label(cid) == "atomic" and not row["atomic_send_conversation"]:
+            if _message_log.derive_source_label(cid) == "atomic" and not _cross_history._atomic_dialogue_selected(row):
                 continue
             if _sillytavern_source_deleted(cid, user_id, soul_id):
                 continue
@@ -3232,7 +3232,7 @@ def _consolidation_request_context(
     con = _sqlite_connect(db_path, mode="ro")
     try:
         con.row_factory = sqlite3.Row
-        if _conversation_state_row(con, cid, user_id=uid, soul_id=soul_id) is None:
+        if _conversation_state_row(con, cid, user_id=uid, soul_id=soul_id, owner_only=True) is None:
             raise HTTPException(status_code=404, detail="conversation state not found")
     finally:
         con.close()
@@ -5149,19 +5149,13 @@ async def atomic_session_start(req: AtomicSessionStartRequest):
     if conversation_id.startswith("chat:atomic-"):
         _atomic_chat.require_sitting_idle(sys.modules[__name__], conversation_id, user_id=uid, soul_id=soul_id)
         state_row, _, _ = _load_turn_state_and_soul_card(conversation_id, user_id=uid, soul_id=soul_id)
-        if state_row.get("atomic_session_ended_at") and (
-            state_row.get("atomic_native_session_id") or state_row.get("atomic_send_conversation") is not None
-        ):
+        if state_row.get("atomic_session_ended_at"):
             raise HTTPException(status_code=409, detail="This Atomic sitting has ended; start a new sitting")
-        now_iso = datetime.now(UTC).isoformat()
         _write_conversation_state(
             conversation_id,
             soul_id=soul_id,
             user_id=uid,
-            updates={
-                "atomic_session_started_at": now_iso,
-                "atomic_session_ended_at": None,
-            },
+            updates={"atomic_session_started_at": datetime.now(UTC).isoformat()},
         )
 
     message = str(req.message or "").strip()
@@ -5194,10 +5188,9 @@ async def atomic_session_start(req: AtomicSessionStartRequest):
 
 def _atomic_closeout(
     transcript: list[dict[str, Any]], *, user_id: str, soul_id: str,
-) -> tuple[list[dict[str, Any]], datetime | None]:
+) -> list[dict[str, Any]]:
     # Atomic excludes controls by saved identity; dialogue wording is not a control signal.
     rows: list[dict[str, Any]] = []
-    latest = None
     for row in transcript:
         role = str(row.get("role") or "").strip().lower()
         content = str(row.get("content") or row.get("message") or "").strip()
@@ -5210,10 +5203,7 @@ def _atomic_closeout(
             "name": user_id if role == "user" else soul_id,
             "created_at": timestamp,
         })
-        created_at = parse_iso_datetime(timestamp)
-        if created_at and (latest is None or created_at > latest):
-            latest = created_at
-    return rows, latest
+    return rows
 
 
 @app.post("/integration/atomic/session_end", operation_id="atomic_session_end", tags=["integration"])
@@ -5227,9 +5217,8 @@ async def atomic_session_end(req: AtomicSessionEndRequest):
         raise HTTPException(status_code=400, detail="conversation_id must start with chat:atomic-")
 
     _atomic_chat.require_sitting_idle(sys.modules[__name__], conversation_id, user_id=uid, soul_id=soul_id, closeout=True)
-    rows, latest_created_at = _atomic_closeout(req.transcript, user_id=uid, soul_id=soul_id)
+    rows = _atomic_closeout(req.transcript, user_id=uid, soul_id=soul_id)
     publish = req.send_conversation and bool(rows)
-    explicit_choice = bool({"send_conversation", "send_summary"} & req.model_fields_set)
     recap = str(req.activity_recap or "").strip() if req.send_summary else ""
     db_path = _sqlite_current_path(uid, soul_id)
     if db_path is None:
@@ -5243,12 +5232,7 @@ async def atomic_session_end(req: AtomicSessionEndRequest):
         with con:
             con.execute("BEGIN IMMEDIATE")
             state = _conversation_state_row(con, conversation_id, user_id=uid, soul_id=soul_id)
-            ended_at = parse_iso_datetime(state["atomic_session_ended_at"]) if state else None
-            # Keep timestamp-based replay only for legacy requests on legacy close-outs.
-            if ended_at and (
-                explicit_choice or state["atomic_send_conversation"] is not None
-                or latest_created_at is None or latest_created_at <= ended_at
-            ):
+            if state and state["atomic_session_ended_at"]:
                 return {"ok": True, "status": "already_ended", "conversation_id": conversation_id}
             if req.send_summary and not recap and {"user", "assistant"} <= {row["role"] for row in rows}:
                 raise HTTPException(status_code=400, detail="activity_recap is required when session has user/soul interchange")
@@ -5270,14 +5254,13 @@ async def atomic_session_end(req: AtomicSessionEndRequest):
                     platform_name="Atomic",
                     connection=con,
                 )
-            now = datetime.now(UTC)
             _write_conversation_state(
                 conversation_id,
                 soul_id=soul_id,
                 user_id=uid,
                 updates={
-                    "atomic_session_ended_at": max(now, latest_created_at or now).isoformat(),
-                    "atomic_send_conversation": publish if explicit_choice else None,
+                    "atomic_session_ended_at": datetime.now(UTC).isoformat(),
+                    "atomic_send_conversation": publish,
                 },
                 connection=con,
             )

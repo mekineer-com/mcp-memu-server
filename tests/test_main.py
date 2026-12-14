@@ -1031,7 +1031,7 @@ async def test_atomic_session_start_returns_context_without_turn_contract(monkey
     assert len(state_writes) == 1
     assert not (main._get_storage_dir(main._CONFIG) / "atomic_chats").exists()
     assert state_writes[0]["atomic_session_started_at"]
-    assert state_writes[0]["atomic_session_ended_at"] is None
+    assert "atomic_session_ended_at" not in state_writes[0]
     snapshot = str(out["snapshot_text"])
     assert "Fictional Soul card" in snapshot
     assert snapshot.count("I paint coastal sketches.") == 1
@@ -1706,7 +1706,7 @@ async def test_atomic_session_end_records_only_recap_and_is_idempotent(
             ],
         )
     )
-    assert later["status"] == "ended"
+    assert later["status"] == "already_ended"
     con = main._sqlite_connect(db_path)
     try:
         con.row_factory = sqlite3.Row
@@ -1717,7 +1717,6 @@ async def test_atomic_session_end_records_only_recap_and_is_idempotent(
         con.close()
     assert [(row["conversation_id"], row["content"]) for row in activity_rows] == [
         ("activity:dm:Atomic", "We reviewed memory summaries."),
-        ("activity:dm:Atomic", "We reviewed one more memory."),
     ]
 
     assert not (storage_dir / "atomic_chats").exists()
@@ -1753,6 +1752,9 @@ async def test_atomic_end_choices_publish_selected_history_once(send_conversatio
             no_recap = await client.post(url, json={**request, "activity_recap": None})
             assert no_recap.status_code == 400
         assert (await client.post(url, json=request)).json()["status"] == "ended"
+        restart = await client.post("/integration/atomic/session_start", json={**scope, "conversation_id": cid})
+        assert restart.status_code == 409
+        assert "sitting has ended" in restart.json()["detail"]
         assert (await client.post(url, json=request)).json()["status"] == "already_ended"
         conflicting = {
             **request, "send_conversation": True, "send_summary": True,
@@ -1822,6 +1824,9 @@ async def test_atomic_legacy_history_cannot_affect_selection(snapshot):
     payload = main._saved_memorize_payload(cid, **scope, failure=failure)
     assert [row["content"] for row in payload["conversation"]] == [recap]
     assert set(payload["_final_cursors"]) == {"activity:dm:Birch"}
+    assert main._memorize_targets_complete(**scope, targets=failure["targets"])
+    with main._sqlite_connect(main._sqlite_current_path(**scope)) as con:
+        con.execute("UPDATE conversations SET atomic_send_conversation = 2 WHERE conversation_id = ?", (cid,))
     assert main._memorize_targets_complete(**scope, targets=failure["targets"])
 
 

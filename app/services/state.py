@@ -179,10 +179,11 @@ def conversation_state_row(
     *,
     user_id: str | None = None,
     soul_id: str | None = None,
+    owner_only: bool = False,
 ) -> sqlite3.Row | None:
     cid = canonical_conversation_id(conversation_id)
-    row = con.execute(
-        "SELECT conversation_id, soul_id, user_id, memorize_chat, digest_cursor, "
+    columns = "soul_id, user_id" if owner_only else (
+        "conversation_id, soul_id, user_id, memorize_chat, digest_cursor, "
         "digest_cursor_source_message_id, digest_cursor_ts, "
         "rolling_summary, rolling_summary_cursor_id, "
         "rolling_summary_cursor_source_message_id, rolling_summary_cursor_ts, "
@@ -193,8 +194,10 @@ def conversation_state_row(
         "last_background_error, last_background_error_at, "
         "atomic_session_started_at, atomic_session_ended_at, "
         "atomic_send_conversation, "
-        "atomic_native_session_id, atomic_native_workspace, atomic_native_turn "
-        "FROM conversations WHERE conversation_id = ? LIMIT 1",
+        "atomic_native_session_id, atomic_native_workspace, atomic_native_turn"
+    )
+    row = con.execute(
+        f"SELECT {columns} FROM conversations WHERE conversation_id = ? LIMIT 1",
         (cid,),
     ).fetchone()
     if row is not None:
