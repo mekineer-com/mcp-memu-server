@@ -1988,7 +1988,7 @@ def register_mentra_routes(
     async def queue_photo_filing(
         path: Path, record: dict[str, Any], sitting_id: str = "", *, retry: bool = False,
     ) -> dict[str, Any]:
-        if any(value is None for value in (get_service_from_scope, background_tasks, memorize_lock_key,
+        if any(value is None for value in (get_service_from_scope, load_turn_state_and_soul_card, background_tasks, memorize_lock_key,
                                           memorize_inflight, consolidation_running, finish_memorize_claim)):
             raise HTTPException(status_code=503, detail="Mentra snapshot finalization is not configured")
         if record["status"] in {"complete", "discarded"}:
@@ -2056,12 +2056,14 @@ def register_mentra_routes(
             memorize_inflight[marker] = None
             try:
                 current_service = get_service_from_scope(scope)
+                _, soul_card, _ = load_turn_state_and_soul_card(**scope)
                 record["status"] = "running"
                 _write_photo_filing(path, record)
                 result = await current_service.memorize(
                     resource_url=media_ref,
                     modality="image",
                     user=scope,
+                    soul_card=soul_card,
                     caption=caption,
                     source_timestamp=record["source_timestamp"],
                     resume_image_filing=True,

@@ -27,6 +27,7 @@ from memu.app.dossier_revision import (
     render_memory_records,
     revision_status_items,
 )
+from memu.database.sqlite.repositories.triple_repo import memory_edge_key, resolve_memory_links
 from memu.prompts.consolidation import anchors as anchors_prompt
 from memu.prompts.consolidation import dossiers as dossiers_prompt
 from memu.prompts.consolidation import weekly as weekly_prompt
@@ -47,6 +48,7 @@ from app.services.graph_edges import (
 from app.services.intention_state import (
     format_intentions_for_prompt,
     merge_consolidated_intentions,
+    normalize_memory_cache,
     validate_intention_replacement,
 )
 from app.services.narrative_self import snapshot_previous_narrative_self
@@ -256,6 +258,12 @@ def _format_dossier_revision_blocks(bundles: Sequence[dict[str, Any]]) -> str:
                     "### Current dossier prose",
                     sectioned[0] if sectioned is not None else str(dossier.summary or ""),
                     "",
+                    "### What changed",
+                    "\n".join(
+                        f"[M{old_ref}] {predicate} [M{new_ref}]"
+                        for old_ref, predicate, new_ref in bundle["memory_changes"]
+                    ) or "(none)",
+                    "",
                     "### cited_member list (already members; remove only if one no longer belongs)",
                     render_memory_records(statuses["cited"]),
                     "",
@@ -271,11 +279,6 @@ def _format_dossier_revision_blocks(bundles: Sequence[dict[str, Any]]) -> str:
             )
         )
     return "\n\n".join(blocks)
-
-
-def _format_current_intentions_section(value: Any, heading: str) -> str:
-    text = format_intentions_for_prompt(value)
-    return f"# {heading}\n{text}" if text else ""
 
 
 def _format_active_dossiers(dossiers: Sequence[Any]) -> str:
@@ -333,11 +336,10 @@ def _render_identity_prompt(
     statuses = {role: revision_status_items(bundle) for role, bundle in bundles.items()}
     system_prompt = anchors_prompt.SYSTEM_PROMPT.format(soul_name=soul_id, user_name=user_name)
     user_prompt = anchors_prompt.USER_PROMPT.format(
+        today=context["today"],
         narrative_self=context["narrative_self"],
         life_goals=context["life_goals"],
-        current_intentions_section=_format_current_intentions_section(
-            inputs["state"]["intentions_active"], "Current intentions (read-only)"
-        ),
+        current_intentions=context["current_intentions"],
         dossier_index=_read_only_citations(inputs["dossier_index"]) or "(none)",
         active_dossiers=_format_active_dossiers(inputs["active_dossiers"]),
         episode_memories=_format_episode_memories(inputs["continuity_episodes"]),
@@ -386,6 +388,7 @@ def _render_weekly_prompt(
         soul_name=soul_id, user_name=inputs["anchor_bundles"]["user"]["dossier"].name
     )
     user_prompt = weekly_prompt.USER_PROMPT.format(
+        today=context["today"],
         narrative_self=identity["narrative_self"] or context["narrative_self"],
         soul_anchor=(
             f"Description: {decisions['soul']['description']}\n\n"
@@ -396,14 +399,17 @@ def _render_weekly_prompt(
             + _read_only_citations(decisions["user"]["resulting_prose"])
         ),
         life_goals=_format_life_goals_for_prompt(active_goals, []),
-        current_intentions_section=_format_current_intentions_section(
-            inputs["state"]["intentions_active"],
-            "Current intentions (keep, reword, or leave out by ID)",
-        ),
+        current_intentions=context["current_intentions"],
+        previous_reflection_date=inputs.get("previous_reflection_date") or "(none yet)",
+        previous_reflection=inputs.get("previous_reflection") or "(none)",
+        working_thoughts="\n".join(
+            f"- {thought}" for thought in normalize_memory_cache(inputs["state"].get("memory_cache"))
+        ) or "(none)",
         dossier_index=_read_only_citations(inputs["dossier_index"]) or "(none)",
         prior_context_memory_items=context["prior_context_memory_items"],
         conversation_history=context["conversation_history"],
         segment_memory_items=context["segment_memory_items"],
+        conflict_memories=context["conflict_memories"],
         existing_memory_edges=context["existing_memory_edges"],
     )
     return system_prompt, user_prompt
@@ -448,29 +454,19 @@ def _prepare_dossier_consolidation_prompts(
 
     anchors = inputs["anchor_bundles"]
     system_prompt = dossiers_prompt.SYSTEM_PROMPT.format(soul_name=soul_id, user_name=anchors["user"]["dossier"].name)
-    literal_fields = {
-        name: "{" + name + "}"
-        for name in (
-            "dossier_id", "dossier_kind", "dossier_title", "target_words",
-            "dossier_description", "current_prose", "cited_memory_records",
-            "candidate_memory_records", "cleanup_memberships", "required_memory_records",
-        )
-    }
     user_prompt = dossiers_prompt.USER_PROMPT.format(
+        today=prompt_context["today"],
         narrative_self=prompt_context["narrative_self"],
         soul_anchor=_read_only_citations(_anchor_context(anchors["soul"], section_labels=False)),
         user_anchor=_read_only_citations(_anchor_context(anchors["user"], section_labels=False)),
         life_goals=_format_life_goals_for_prompt(inputs["active_life_goals"], []),
-        current_intentions_section=_format_current_intentions_section(
-            inputs["state"]["intentions_active"], "Current intentions (read-only)"
-        ),
+        current_intentions=prompt_context["current_intentions"],
         dossier_index=_read_only_citations(inputs["dossier_index"]) or "(none)",
         active_dossiers=_format_active_dossiers(inputs["active_dossiers"]),
         prior_context_memory_items=prompt_context["prior_context_memory_items"],
         conversation_history=prompt_context["conversation_history"],
         segment_memory_items=prompt_context["segment_memory_items"],
         dossier_revision_blocks=_format_dossier_revision_blocks(bundles),
-        **literal_fields,
     )
 
     identity_system, identity_user = _render_identity_prompt(
@@ -725,6 +721,9 @@ def _build_consolidation_prompt_context(
         prior_context_memory_items,
     )
     segment_memory_items_text = _format_segment_memory_items_for_prompt(segment_groups, id_map)
+    conflict_memories = _format_segment_memory_items_for_prompt(
+        [{"memory_summaries": inputs.get("conflict_memories", [])}], id_map
+    )
     refs_by_id = {item_id: ref for ref, item_id in id_map.items()}
     existing_edges = "\n".join(
         f"- [{refs_by_id[row['subject_id']]}] {row['predicate']} [{refs_by_id[row['object_id']]}]"
@@ -732,12 +731,16 @@ def _build_consolidation_prompt_context(
         if row["subject_id"] in refs_by_id and row["object_id"] in refs_by_id
     ) or "(none)"
     narrative = str(inputs.get("narrative_self") or "").strip()
+    started = parse_iso_datetime(inputs.get("started_at")) or datetime.now(UTC)
     return {
+        "today": started.astimezone().date().isoformat(),
+        "current_intentions": format_intentions_for_prompt(inputs["state"]["intentions_active"]) or "(none)",
         "narrative_self": narrative or "(none)",
         "life_goals": life_goals_text,
         "prior_context_memory_items": prior_context_text,
         "conversation_history": str(inputs.get("all_chat_history") or "") or "(none)",
         "segment_memory_items": segment_memory_items_text,
+        "conflict_memories": conflict_memories,
         "existing_memory_edges": existing_edges,
         "id_map": id_map,
     }
@@ -771,6 +774,81 @@ def _remap_edges_with_memory_ids(
             mapped["confidence"] = edge["confidence"]
         out.append(mapped)
     return out
+
+
+_ACTIVE_MEMORY = """
+  AND (merged_into IS NULL OR TRIM(merged_into) = '')
+  AND NOT EXISTS (
+    SELECT 1 FROM triples t
+    WHERE t.subject_id = memory_items.id AND t.subject_kind = 'memory' AND t.object_kind = 'memory'
+      AND t.soul_id = memory_items.soul_id AND t.user_id = memory_items.user_id
+      AND t.predicate = 'superseded_by' AND t.valid_to IS NULL
+  )
+"""
+
+
+def _memory_summaries(rows: Sequence[sqlite3.Row]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": str(row["id"]).strip(),
+            "memory_ref": int(row["memory_ref"] or 0),
+            "summary": str(row["summary"]).strip(),
+            "memory_type": str(row["memory_type"] or "").strip(),
+            "happened_at": row["happened_at"] or parse_iso_datetime(row["created_at"]),
+        }
+        for row in rows
+        if str(row["id"] or "").strip() and str(row["summary"] or "").strip()
+    ]
+
+
+def _active_context_items(
+    con: sqlite3.Connection, soul_id: str, user_id: str, ids: Sequence[str], excluded: list[str],
+) -> list[dict[str, Any]]:
+    if not ids:
+        return []
+    rows = con.execute(
+        "SELECT id, memory_ref, memory_type, summary, happened_at, created_at, segment_id "
+        "FROM memory_items WHERE soul_id = ? AND user_id = ? "
+        f"AND id IN ({','.join('?' for _ in ids)}) {_ACTIVE_MEMORY} ORDER BY memory_ref",
+        (soul_id, user_id, *ids),
+    ).fetchall()
+    return _memory_summaries([row for row in rows if row["segment_id"] not in excluded])
+
+
+def _weekly_connections(
+    con: sqlite3.Connection, soul_id: str, user_id: str, evidence: set[str], excluded: list[str],
+) -> dict[str, Any]:
+    # Keep the stored endpoints for invalidation, even when Weekly sees their successors.
+    predicates = (*ALLOWED_EDGE_PREDICATES, "superseded_by")
+    rows = con.execute(
+        "SELECT subject_id, predicate, object_id FROM triples "
+        "WHERE soul_id = ? AND user_id = ? AND subject_kind = 'memory' AND object_kind = 'memory' "
+        f"AND valid_to IS NULL AND predicate IN ({','.join('?' for _ in predicates)})",
+        (soul_id, user_id, *predicates),
+    ).fetchall()
+    if not any(row["predicate"] in ALLOWED_EDGE_PREDICATES for row in rows):
+        return {"conflict_memories": [], "existing_memory_edges": []}
+    targets = dict(con.execute(
+        "SELECT id, merged_into FROM memory_items WHERE soul_id = ? AND user_id = ?",
+        (soul_id, user_id),
+    ))
+    originals = resolve_memory_links(rows, targets, ALLOWED_EDGE_PREDICATES)
+    others: set[str] = set()
+    for left, predicate, right in originals:
+        if predicate == "conflicts_with" and (left in evidence or right in evidence):
+            others.update((left, right))
+
+    conflicts = _active_context_items(con, soul_id, user_id, sorted(others - evidence), excluded)
+    shown = evidence | {item["id"] for item in conflicts}
+    visible = [key for key in sorted(originals) if key[0] in shown and key[2] in shown]
+    return {
+        "conflict_memories": conflicts,
+        "existing_memory_edges": [
+            {"subject_id": left, "predicate": predicate, "object_id": right}
+            for left, predicate, right in visible
+        ],
+        "edge_originals": {key: [dict(row) for row in originals[key]] for key in visible},
+    }
 
 
 def gather_consolidation_inputs(
@@ -951,32 +1029,16 @@ ORDER BY updated_at ASC, id ASC
                 )
                 entry["conversation_id"] = pending_conversation_id
                 rows = con.execute(
-                    """
+                    f"""
 SELECT id, memory_ref, summary, memory_type, happened_at, created_at
 FROM memory_items
 WHERE soul_id = ? AND user_id = ? AND conversation_id = ? AND segment_id = ? AND memory_type NOT IN ('narrative_self')
-  AND (merged_into IS NULL OR TRIM(merged_into) = '')
-  AND NOT EXISTS (
-    SELECT 1 FROM triples t
-    WHERE t.subject_id = memory_items.id
-      AND t.predicate = 'evolved_into'
-      AND t.valid_to IS NULL
-  )
+{_ACTIVE_MEMORY}
 ORDER BY created_at ASC, id ASC
 """,
                     (soul_id, user_id, pending_conversation_id, segment_id),
                 ).fetchall()
-                entry["memory_summaries"] = [
-                    {
-                        "id": str(row["id"] or "").strip(),
-                        "memory_ref": int(row["memory_ref"] or 0),
-                        "summary": str(row["summary"] or "").strip(),
-                        "memory_type": str(row["memory_type"] or "").strip(),
-                        "happened_at": row["happened_at"] or parse_iso_datetime(row["created_at"]),
-                    }
-                    for row in rows
-                    if str(row["id"] or "").strip() and str(row["summary"] or "").strip()
-                ]
+                entry["memory_summaries"] = _memory_summaries(rows)
                 segment_inputs.append(entry)
 
         segment_inputs.sort(key=lambda entry: (
@@ -991,7 +1053,6 @@ ORDER BY created_at ASC, id ASC
             for segment_id in pending_ids
         ]
 
-        prior_context_memory_items: list[dict[str, Any]] = []
         all_prior_context_ids: list[str] = []
         try:
             for rr in selected_resource_rows:
@@ -1004,48 +1065,18 @@ ORDER BY created_at ASC, id ASC
         except (sqlite3.Error, TypeError, ValueError, json.JSONDecodeError):
             log.error("consolidation: failed loading resource prior_context history", exc_info=True)
         clean_ids = list(dict.fromkeys(all_prior_context_ids))
-        if clean_ids:
-            placeholders = ",".join("?" for _ in clean_ids)
-            ret_rows = con.execute(
-                f"""
-SELECT id, memory_ref, memory_type, summary, happened_at, created_at
-FROM memory_items
-WHERE id IN ({placeholders}) AND soul_id = ? AND user_id = ?
-  AND (merged_into IS NULL OR TRIM(merged_into) = '')
-  AND NOT EXISTS (
-    SELECT 1 FROM triples t
-    WHERE t.subject_id = memory_items.id
-      AND t.predicate = 'evolved_into'
-      AND t.valid_to IS NULL
-  )
-""",
-                tuple(clean_ids) + (soul_id, user_id),
-            ).fetchall()
-            items_by_id: dict[str, dict[str, Any]] = {}
-            prior_context_memory_items = []
-            for row in ret_rows:
-                mid = str(row["id"] or "").strip()
-                summary = str(row["summary"] or "").strip()
-                if not mid or not summary:
-                    continue
-                prior_entry: dict[str, Any] = {
-                    "id": mid,
-                    "memory_ref": int(row["memory_ref"] or 0),
-                    "summary": summary,
-                    "memory_type": str(row["memory_type"] or "").strip(),
-                    "happened_at": row["happened_at"] or parse_iso_datetime(row["created_at"]),
-                }
-                items_by_id[mid] = prior_entry
-                prior_context_memory_items.append(prior_entry)
-
-            edge_predicates = ("caused_by", "evokes", "conflicts_with", "parallels", "shaped_by")
+        prior_context_memory_items = _active_context_items(con, soul_id, user_id, clean_ids, excluded_segment_ids)
+        if prior_context_memory_items:
+            items_by_id = {item["id"]: item for item in prior_context_memory_items}
+            edge_predicates = tuple(ALLOWED_EDGE_PREDICATES)
             edge_placeholders = ",".join("?" for _ in clean_ids)
             pred_placeholders = ",".join("?" for _ in edge_predicates)
             edge_rows = con.execute(
                 f"SELECT subject_id, predicate, object_id FROM triples "
                 f"WHERE subject_id IN ({edge_placeholders}) AND object_id IN ({edge_placeholders}) "
-                f"AND predicate IN ({pred_placeholders}) AND valid_to IS NULL",
-                tuple(clean_ids) + tuple(clean_ids) + tuple(edge_predicates),
+                f"AND predicate IN ({pred_placeholders}) AND valid_to IS NULL "
+                "AND soul_id = ? AND user_id = ? AND subject_kind = 'memory' AND object_kind = 'memory'",
+                (*clean_ids, *clean_ids, *edge_predicates, soul_id, user_id),
             ).fetchall()
             for er in edge_rows:
                 subj = str(er["subject_id"]).strip()
@@ -1061,30 +1092,31 @@ WHERE id IN ({placeholders}) AND soul_id = ? AND user_id = ?
                         "happened_at": obj_item.get("happened_at"),
                     }
 
-        evidence_ids = sorted({
+        evidence_ids = {
             str(item["id"])
             for group in segment_inputs
             for item in group.get("memory_summaries") or []
             if isinstance(item, dict)
-        } | {str(item["id"]) for item in prior_context_memory_items})
-        existing_memory_edges: list[dict[str, str]] = []
-        if evidence_ids and not historical:
-            evidence_id_set = set(evidence_ids)
-            edge_rows = con.execute(
-                "SELECT subject_id, predicate, object_id FROM triples "
-                "WHERE predicate IN ('caused_by', 'evokes', 'conflicts_with', 'parallels', 'shaped_by') "
-                "AND valid_to IS NULL ORDER BY subject_id, predicate, object_id"
-            ).fetchall()
-            existing_memory_edges = [
-                {
-                    "subject_id": str(row["subject_id"]),
-                    "predicate": str(row["predicate"]),
-                    "object_id": str(row["object_id"]),
-                }
-                for row in edge_rows
-                if str(row["subject_id"]) in evidence_id_set
-                and str(row["object_id"]) in evidence_id_set
-            ]
+        } | {str(item["id"]) for item in prior_context_memory_items}
+        weekly_context: dict[str, Any] = {}
+        if not historical:
+            if evidence_ids:
+                weekly_context = _weekly_connections(con, soul_id, user_id, evidence_ids, excluded_segment_ids)
+            # Weekly companions have a conversation, unlike self suggestions and
+            # retired goals, but no explicit speaker ID, unlike annulments.
+            if last_success_at:
+                previous = con.execute(
+                    "SELECT summary, created_at FROM memory_items WHERE soul_id = ? AND user_id = ? "
+                    "AND memory_type = 'reflection' AND source_role = 'soul' "
+                    f"AND conversation_id IS NOT NULL AND speaker_id IS NULL {_ACTIVE_MEMORY} "
+                    "ORDER BY created_at DESC, memory_ref DESC LIMIT 1",
+                    (soul_id, user_id),
+                ).fetchone()
+                # The success clock stores the start of the committed run.
+                when = parse_iso_datetime(previous["created_at"]) if previous else None
+                if when and when >= last_success_at:
+                    weekly_context["previous_reflection"] = previous["summary"]
+                    weekly_context["previous_reflection_date"] = when.astimezone().date().isoformat()
 
         return {
             "status": "ready",
@@ -1102,7 +1134,7 @@ WHERE id IN ({placeholders}) AND soul_id = ? AND user_id = ?
             "last_consolidation_at": state.get("last_consolidation_at"),
             "started_at": now.isoformat(),
             "prior_context_memory_items": prior_context_memory_items,
-            "existing_memory_edges": existing_memory_edges,
+            **weekly_context,
             "selected_segment_ids": selected_segment_ids,
             "excluded_segment_ids": list(dict.fromkeys(excluded_segment_ids)),
             "selected_segment_ids_by_conversation": selected_by_conversation,
@@ -1167,6 +1199,12 @@ async def run_consolidation_llm(
             raise ValueError("Weekly reflection edge references memory outside supplied evidence")
         if len(remapped_invalidations) != len(weekly["edge_invalidations"]):
             raise ValueError("Weekly reflection invalidation references memory outside supplied evidence")
+        originals = inputs.get("edge_originals", {})
+        remapped_invalidations = [
+            stored
+            for edge in remapped_invalidations
+            for stored in originals.get(memory_edge_key(edge["subject_id"], edge["predicate"], edge["object_id"]), [edge])
+        ]
 
     new_narrative = str(identity["narrative_self"] or "").strip() or None
     current_narrative = str(inputs.get("narrative_self") or "").strip() or None
@@ -1177,6 +1215,13 @@ async def run_consolidation_llm(
     if snapshot_old_narrative:
         assert current_narrative is not None
         embed_inputs.append(current_narrative)
+    retired_goals = {
+        text: f"I used to want: {text}"
+        for text in identity["life_goal_remove"]
+        if text in inputs["active_life_goals"]
+    }
+    goal_offset = len(embed_inputs)
+    embed_inputs.extend(retired_goals.values())
     embeddings = await svc.embed(embed_inputs, profile="embedding") if embed_inputs else []
     if len(embeddings) != len(embed_inputs):
         raise ValueError("Consolidation embedding count does not match inputs")
@@ -1201,6 +1246,10 @@ async def run_consolidation_llm(
         "narrative_self": new_narrative,
         "life_goal_add": identity["life_goal_add"],
         "life_goal_remove": identity["life_goal_remove"],
+        "retired_goal_memories": {
+            text: (summary, embedding)
+            for (text, summary), embedding in zip(retired_goals.items(), embeddings[goal_offset:], strict=True)
+        },
         "old_narrative_text": current_narrative if snapshot_old_narrative else None,
         "old_narrative_embedding": old_narrative_embedding,
     }
@@ -1302,7 +1351,7 @@ ORDER BY updated_at ASC, id ASC
                 else:
                     removed_ids[description] = str(row["id"])
 
-            goals_to_mark_removed: list[str] = []
+            goals_to_mark_removed: dict[str, str] = {}
             goals_to_delete: list[str] = []
             goals_to_restore: list[str] = []
             goals_to_add: list[tuple[str, str]] = []
@@ -1312,7 +1361,7 @@ ORDER BY updated_at ASC, id ASC
                 if not text:
                     continue
                 if text in active_ids:
-                    goals_to_mark_removed.append(active_ids[text])
+                    goals_to_mark_removed[text] = active_ids[text]
                     removed_ids[text] = active_ids[text]
                     active_ids.pop(text, None)
                 elif text in removed_ids:
@@ -1390,10 +1439,18 @@ ORDER BY updated_at ASC, id ASC
                     summary=narrative_self,
                 )
 
-            for goal_id in goals_to_mark_removed:
+            for text, goal_id in goals_to_mark_removed.items():
+                if goal_id in goals_to_restore:
+                    continue
                 con.execute(
                     "UPDATE life_goals SET status = 'removed', updated_at = ? WHERE id = ?",
                     (now_iso, goal_id),
+                )
+                summary, embedding = llm_results["retired_goal_memories"][text]
+                svc.database.memory_item_repo.create_item(
+                    resource_id=None, memory_type="reflection", source_role="soul",
+                    summary=summary, embedding=embedding, user_data=scope,
+                    happened_at=datetime.now(UTC), session=session,
                 )
             for goal_id in goals_to_delete:
                 con.execute("DELETE FROM life_goals WHERE id = ?", (goal_id,))

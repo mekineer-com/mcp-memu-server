@@ -869,7 +869,9 @@ def test_preview_counts_stored_display_and_cross_context_without_calls_or_insert
     svc = SimpleNamespace(user_config=SimpleNamespace(user_name="TestHuman"),
                           _claude_code=False, llm_profiles=SimpleNamespace(profiles={"default": profile}),
                           list_active_dossiers=lambda _: anchors, build_dossier_index=lambda _, **_kw: "Known dossier index",
-                          _get_database=lambda: SimpleNamespace(memory_item_repo=SimpleNamespace(
+                          _get_database=lambda: SimpleNamespace(
+                              triple_repo=SimpleNamespace(resolved_memory_edges=lambda *_args: []),
+                              memory_item_repo=SimpleNamespace(
                               list_items_by_ids=lambda ids, identity: {"pending-memory": {"id": "pending-memory",
                                   "memory_type": "knowledge", "summary": "Current pending memory wording"}})),
                           _model_dump_without_embeddings=dict)

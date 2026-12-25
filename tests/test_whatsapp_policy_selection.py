@@ -65,7 +65,7 @@ def selection_fixture(tmp_path, monkeypatch):
     con.row_factory = sqlite3.Row
     con.execute("""CREATE TABLE conversations (
         conversation_id TEXT, user_id TEXT DEFAULT 'TestOwner', soul_id TEXT DEFAULT 'TestSoul',
-        memorize_chat INTEGER, digest_cursor INTEGER,
+        memorize_chat INTEGER, atomic_send_conversation INTEGER, digest_cursor INTEGER,
         last_memorize_at TEXT, digest_cursor_source_message_id TEXT, digest_cursor_ts INTEGER,
         rolling_summary_cursor_id INTEGER, rolling_summary_cursor_source_message_id TEXT,
         rolling_summary_cursor_ts INTEGER, rolling_summary TEXT, rolling_summary_updated_at TEXT,

@@ -35,6 +35,12 @@ from app.services.consolidation import run_consolidation_llm
 from app.services.state import conversation_state_from_row, conversation_state_row, write_conversation_state
 
 
+@pytest.fixture(autouse=True)
+def _isolated_chat_context(monkeypatch):
+    monkeypatch.setattr(message_log, "_load_whatsapp_directory_names", lambda: {})
+    monkeypatch.setattr(cross_history, "_load_background_context_for_ai", lambda **_kw: [])
+
+
 class _DossierContextService:
     def __init__(self, *, due_ids=(), profiles=("default", "revision"), stale_id=None, user_name="TestUser") -> None:
         self.memorize_config = SimpleNamespace(category_update_llm_profile="revision")
@@ -62,6 +68,7 @@ class _DossierContextService:
                 description=f"{dossier_id} description", summary="## Current\nStable.",
             ),
             "target_words": 300,
+            "memory_changes": [(8, "evolved_into", 9), (10, "superseded_by", 11)] if dossier_id == "first" else [],
             "cleanup_items": [], "cited_items": [], "pending_items": [],
             "candidate_items": [], "linked_item_ids": [],
             "linked_inactive_item_ids": [], "cited_unlinked_item_ids": [],
@@ -144,6 +151,7 @@ def test_consolidation_preflight_checks_both_profiles(profiles, consolidation_pr
 
 def _inputs() -> dict:
     return {
+        "started_at": datetime(2026, 7, 12, 12).astimezone().isoformat(),
         "narrative_self": "I am steady.",
         "active_life_goals": ["Stay curious"],
         "removed_life_goals": [],
@@ -195,15 +203,16 @@ def test_real_dossier_preparation_citation_boundaries(
         category_id=dossier.id, summary=f"## Account\nEarlier [M{old.memory_ref}].",
     )
     store.triple_repo.add(Triple(
-        subject_id=old.id, subject_kind="memory", predicate="evolved_into",
+        subject_id=old.id, subject_kind="memory", predicate="superseded_by",
         object_id=new.id, object_kind="memory", source_memory_id=new.id,
     ), user_data=scope)
     inputs = {
         **_inputs(), "historical": historical, "selected_segment_ids": selected, "excluded_segment_ids": excluded,
     }
-    bundles, _, _, _ = consolidation._prepare_dossier_consolidation_prompts(svc, inputs=inputs, **scope)
+    bundles, _, prompt, _ = consolidation._prepare_dossier_consolidation_prompts(svc, inputs=inputs, **scope)
     assert [bundle["dossier"].id for bundle in bundles] == ([dossier.id] if expected else [])
     if expected:
+        assert f"[M{old.memory_ref}] superseded_by [M{new.memory_ref}]" in prompt
         assert {item.id for item in bundles[0]["cleanup_items"]} == {old.id}
         assert {item.id for item in bundles[0]["candidate_items"]} == {new.id}
         assert bundles[0]["linked_inactive_item_ids"] == []
@@ -237,8 +246,16 @@ async def test_dossier_context_uses_one_holistic_call_and_preserves_due_order(du
     assert [call for call in svc.calls if call[0] == "chat"] == [("chat", "dossiers")]
     assert [call[1] for call in svc.calls if call[0] == "apply"] == list(due_ids)
     assert all(call[2]["description"] == "R&D, a<b; & < &amp;." for call in svc.calls if call[0] == "apply")
-    assert "Complete active life-domain dossiers" in svc.prompts[0]
-    assert "Life-domain dossiers needing my care now" in svc.prompts[0]
+    prompt = svc.prompts[0]
+    assert "# Active life-domain dossiers (for reference)" in prompt
+    assert "# Dossiers to revise" in prompt
+    assert "{dossier_id}" not in prompt and "{memory_changes}" not in prompt
+    assert prompt.count("### What changed") == len(due_ids)
+    assert prompt.count("[M8] evolved_into [M9]") == prompt.count("[M10] superseded_by [M11]") == 1
+    for dossier_id in due_ids:
+        assert f"## Dossier {dossier_id}\nKind: topic\nTitle: {dossier_id.title()}\nTarget words: 300" in prompt
+    assert prompt.count("### pending_member list (decide add or remove for each)") == len(due_ids)
+    assert prompt.index("### pending_member") < prompt.index("# reply schema reminder") < prompt.index("<dossier_revisions>")
 
 
 @pytest.mark.asyncio
@@ -283,6 +300,9 @@ async def test_dry_prompt_preparation_is_reused_without_model_calls_or_rebuildin
 async def test_display_name_matches_estimates_and_all_execution_phases(monkeypatch, user_name):
     svc = _DossierContextService(due_ids=("first",), user_name=user_name)
     inputs = _inputs()
+    inputs["state"]["memory_cache"] = [f"Thought {i}" for i in range(8)]
+    inputs["previous_reflection"] = "I still wonder about the harbour."
+    inputs["previous_reflection_date"] = "2026-07-05"
     scope = {"soul_id": "TestSoul", "user_id": "TestOwnerID"}
     estimated_prompts = []
     estimate = consolidation.estimate_prompt_tokens
@@ -301,6 +321,11 @@ async def test_display_name_matches_estimates_and_all_execution_phases(monkeypat
     executed_prompts = [system + "\n" + prompt for system, prompt in zip(svc.system_prompts, svc.prompts)]
     assert executed_prompts[:2] == initial_prompts[:2]
     assert all(prompt in estimated_prompts for prompt in executed_prompts)
+    assert all("Today is 2026-07-12." in prompt for prompt in executed_prompts)
+    assert all("Thought 1" not in prompt and "harbour" not in prompt for prompt in executed_prompts[:2])
+    weekly = executed_prompts[-1]
+    assert "My previous reflection was on 2026-07-05\nI still wonder about the harbour." in weekly
+    assert "Thought 0" not in weekly and all(f"Thought {i}" in weekly for i in range(1, 8))
     assert all(user_name in prompt and scope["user_id"] not in prompt for prompt in initial_prompts)
     assert all(user_name in prompt and scope["user_id"] not in prompt for prompt in executed_prompts)
     assert inputs["anchor_bundles"]["user"]["dossier"].name == user_name
@@ -378,6 +403,9 @@ async def test_anchor_then_weekly_stages_prepare_writes_only_after_both_validate
     assert out["intentions_snapshot"] == []
     assert out["intentions_replacement"] == []
     assert out["life_goal_remove"] == expected
+    assert out["retired_goal_memories"] == (
+        {"Stay curious": ("I used to want: Stay curious", [1.0])} if "Stay curious" in expected else {}
+    )
     if removal in {"Unknown goal", "mixed"}:
         assert "skipping unmatched life-goal removal 'Unknown goal'" in caplog.text
     assert "Description: soul description" in svc.prompts[0]
@@ -477,7 +505,36 @@ async def test_short_embedding_response_fails_before_anchor_apply() -> None:
 
 
 @pytest.mark.asyncio
-async def test_weekly_edges_are_limited_to_full_supplied_memories() -> None:
+async def test_weekly_edges_are_limited_to_full_supplied_memories(tmp_path, request) -> None:
+    from memu.database.models import Triple
+
+    class EdgeScope(BaseModel):
+        user_id: str | None = None
+        soul_id: str | None = None
+
+    path = tmp_path / "weekly.db"
+    scope = {"soul_id": "TestSoul", "user_id": "TestUser"}
+    engine = MemoryService(
+        database_config={"metadata_store": {"provider": "sqlite", "dsn": f"sqlite:///{path}"}},
+        user_config={"model": EdgeScope},
+    )
+    store = engine.database
+    request.addfinalizer(store.close)
+    older, newer, other, wrong, copy = [
+        store.memory_item_repo.create_item(
+            memory_type="knowledge", summary=text, embedding=[1.0, 0.0], user_data=scope,
+        )
+        for text in ("Older", "Newer", "The other account", "Wrong", "Copy")
+    ]
+    for left, predicate, right in (
+        (older, "parallels", newer), (wrong, "conflicts_with", newer),
+        (newer, "conflicts_with", wrong), (wrong, "superseded_by", copy),
+    ):
+        store.triple_repo.add(Triple(
+            subject_id=left.id, subject_kind="memory", predicate=predicate,
+            object_id=right.id, object_kind="memory", source_memory_id=left.id,
+        ), user_data=scope)
+    store.memory_item_repo.update_item(item_id=copy.id, merged_into=other.id)
     svc = _DossierContextService()
     original_chat = svc.chat
 
@@ -487,22 +544,17 @@ async def test_weekly_edges_are_limited_to_full_supplied_memories() -> None:
             svc.prompts.append(prompt)
             return """<weekly_reflection><intentions/><edges><edge>
 <subject_id>[M1]</subject_id><predicate>parallels</predicate><object_id>[M2]</object_id><confidence>0.8</confidence>
-</edge></edges><companion_memory>I noticed the echo.</companion_memory></weekly_reflection>"""
+</edge><invalidate><subject_id>[M3]</subject_id><predicate>conflicts_with</predicate><object_id>[M2]</object_id>
+</invalidate></edges><companion_memory>I noticed the echo.</companion_memory></weekly_reflection>"""
         return await original_chat(prompt, **kwargs)
 
     svc.chat = chat
     inputs = _inputs()
-    inputs["prior_context_memory_items"] = [
-        {"id": "older", "memory_ref": 1, "memory_type": "episode", "summary": "Older"}
-    ]
-    inputs["segment_inputs"] = [{
-        "memory_summaries": [
-            {"id": "newer", "memory_ref": 2, "memory_type": "episode", "summary": "Newer"}
-        ]
-    }]
-    inputs["existing_memory_edges"] = [
-        {"subject_id": "older", "predicate": "parallels", "object_id": "newer"}
-    ]
+    inputs["prior_context_memory_items"] = [older.model_dump()]
+    inputs["segment_inputs"] = [{"memory_summaries": [newer.model_dump()]}]
+    with sqlite_connect(path) as con:
+        con.row_factory = sqlite3.Row
+        inputs.update(consolidation._weekly_connections(con, **scope, evidence={older.id, newer.id}, excluded=[]))
     await prepare_dossier_consolidation_context(
         svc, inputs=inputs, soul_id="TestSoul", user_id="TestUser"
     )
@@ -512,10 +564,16 @@ async def test_weekly_edges_are_limited_to_full_supplied_memories() -> None:
     )
 
     assert out["edges"] == [{
-        "subject_id": "older", "predicate": "parallels",
-        "object_id": "newer", "confidence": 0.8,
+        "subject_id": older.id, "predicate": "parallels",
+        "object_id": newer.id, "confidence": 0.8,
     }]
-    assert "[M1] parallels [M2]" in svc.prompts[-1]
+    assert any(pair in svc.prompts[-1] for pair in ("[M1] parallels [M2]", "[M2] parallels [M1]"))
+    assert any(pair in svc.prompts[-1] for pair in ("[M2] conflicts_with [M3]", "[M3] conflicts_with [M2]"))
+    assert "The other account" in svc.prompts[-1] and "The other account" not in svc.prompts[0]
+    assert consolidation.invalidate_memory_edges(store.triple_repo, out["edge_invalidations"], scope=scope) == 1
+    with sqlite_connect(path) as con:
+        assert con.execute("SELECT valid_to IS NOT NULL FROM triples WHERE predicate='conflicts_with'").fetchall() == [(1,)]
+    assert set(store.memory_item_repo.list_items(scope)) == {older.id, newer.id, other.id}
 
 
 @pytest.mark.asyncio
@@ -918,7 +976,7 @@ def test_gather_consolidation_inputs_skips_when_no_pending_segments() -> None:
 
 @pytest.mark.parametrize("ambiguous_path", [False, True])
 @pytest.mark.parametrize("manifest_exists", [False, True])
-def test_gather_consolidation_inputs_collects_all_pending_conversations(tmp_path: Path, ambiguous_path, manifest_exists, monkeypatch) -> None:
+def test_gather_consolidation_inputs_collects_all_pending_conversations(tmp_path: Path, ambiguous_path, manifest_exists) -> None:
     db_path = tmp_path / "soul.db"
     con = sqlite3.connect(db_path)
     try:
@@ -928,10 +986,12 @@ def test_gather_consolidation_inputs_collects_all_pending_conversations(tmp_path
 CREATE TABLE memory_items (
     id TEXT, memory_ref INTEGER, summary TEXT, memory_type TEXT,
     happened_at DATETIME, created_at DATETIME, soul_id TEXT, user_id TEXT,
-    conversation_id TEXT, segment_id TEXT, merged_into TEXT
+    conversation_id TEXT, segment_id TEXT, merged_into TEXT, source_role TEXT, speaker_id TEXT
 );
 CREATE TABLE triples (
-    subject_id TEXT, predicate TEXT, object_id TEXT, valid_to DATETIME
+    subject_id TEXT, predicate TEXT, object_id TEXT, valid_to DATETIME,
+    user_id TEXT DEFAULT 'UserX', soul_id TEXT DEFAULT 'SoulX',
+    subject_kind TEXT DEFAULT 'memory', object_kind TEXT DEFAULT 'memory'
 );
 CREATE TABLE resources (
     soul_id TEXT, user_id TEXT, created_at DATETIME, memory_prior_context TEXT,
@@ -1041,6 +1101,39 @@ INSERT INTO memory_items (
             "INSERT INTO triples (subject_id, predicate, object_id, valid_to) "
             "VALUES ('prior-evolved', 'evolved_into', 'mem-0', NULL)"
         )
+        con.executemany(
+            "INSERT INTO memory_items (id, memory_ref, summary, memory_type, soul_id, user_id, merged_into) "
+            "VALUES (?, ?, ?, 'knowledge', ?, ?, ?)",
+            [
+                ("other", 103, "Other account", soul_id, user_id, None),
+                ("second-hop", 104, "Too far", soul_id, user_id, None),
+                ("foreign", 105, "Foreign", "OtherSoul", user_id, None),
+                ("obsolete", 106, "Retired", soul_id, user_id, None),
+                ("copy", 107, "Duplicate", soul_id, user_id, "other"),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO triples (subject_id, predicate, object_id) VALUES (?, ?, ?)",
+            [
+                ("mem-29", "superseded_by", "mem-1"),
+                ("obsolete", "conflicts_with", "mem-0"),
+                ("obsolete", "superseded_by", "copy"),
+                ("other", "conflicts_with", "second-hop"),
+                ("mem-1", "conflicts_with", "foreign"),
+                ("mem-1", "parallels", "second-hop"),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO memory_items (id, summary, memory_type, source_role, soul_id, user_id, "
+            "conversation_id, speaker_id, created_at) VALUES (?, ?, 'reflection', 'soul', ?, ?, ?, ?, ?)",
+            [
+                ("r1", "First", soul_id, user_id, "conv-a", None, "2025-12-24 12:00:00"),
+                ("r2", "Last weekly", soul_id, user_id, "conv-b", None, "2026-01-01 12:00:00"),
+                ("r3", "Annulment", soul_id, user_id, "conv-a", "soul:x", "2026-01-02 12:00:00"),
+                ("r4", "Suggestion", soul_id, user_id, None, None, "2026-01-03 12:00:00"),
+                ("r5", "Wrong owner", soul_id, "OtherOwner", "conv-a", None, "2026-01-04 12:00:00"),
+            ],
+        )
         con.execute(
             "INSERT INTO resources (soul_id, user_id, created_at, memory_prior_context, "
             "conversation_id, segment_id, local_path, modality) VALUES (?, ?, ?, ?, ?, ?, ?, 'conversation')",
@@ -1048,7 +1141,7 @@ INSERT INTO memory_items (
                 soul_id,
                 user_id,
                 "2026-01-01 00:02:00.000000",
-                json.dumps(["mem-0", "prior-merged", "prior-evolved"]),
+                json.dumps(["mem-0", "prior-merged", "prior-evolved", "mem-29"]),
                 "conv-a", "conv-a:0-0", str(chat_dirs["conv-a"] / "segments" / "segment_0.json"),
             ),
         )
@@ -1128,7 +1221,6 @@ INSERT INTO memory_items (
     assert [row["segment_id"] for row in out["segment_inputs"]] == [historical_id, "conv-a:0-0", "conv-b:0-0"]
     assert out["segment_inputs"][0]["start_idx"] == out["segment_inputs"][0]["end_idx"] == 1
     assert [row["content"] for row in out["current_chat_messages"]] == ["older imported history", "message 0", "message 1"]
-    monkeypatch.setattr(message_log, "_load_whatsapp_directory_names", lambda: {})
     render_rows = [*out["current_chat_messages"], {
             "conversation_id": "whatsapp:dm:fictional", "role": "user",
             "source_conversation_id": "whatsapp:dm:fictional",
@@ -1143,15 +1235,26 @@ INSERT INTO memory_items (
         assert "a separate platform" in rendered
         assert rendered.index("older imported history") < rendered.index("message 0") < rendered.index("message 1")
     assert len(out["segment_inputs"][1]["memory_summaries"]) == 30
-    assert [item["id"] for item in out["prior_context_memory_items"]] == ["mem-0"]
+    assert [item["id"] for item in out["prior_context_memory_items"]] == ["mem-0", "prior-evolved"]
+    assert "prior-evolved" in {item["id"] for item in out["segment_inputs"][1]["memory_summaries"]}
+    assert [item["id"] for item in out["conflict_memories"]] == ["other"]
+    assert out["previous_reflection"] == "Last weekly"
+    assert out["previous_reflection_date"] == "2026-01-01"
+    assert len(out["existing_memory_edges"]) == 1
+    conflict = out["existing_memory_edges"][0]
+    assert conflict["predicate"] == "conflicts_with"
+    assert {conflict["subject_id"], conflict["object_id"]} == {"mem-0", "other"}
     expected_creation = datetime(2026, 1, 1, microsecond=123456, tzinfo=UTC)
     assert out["prior_context_memory_items"][0]["happened_at"] == expected_creation
     assert out["segment_inputs"][1]["memory_summaries"][0]["happened_at"] == expected_creation
 
     dateless_file = chat_dirs["conv-b"] / "segments" / "segment_0.json"
+    with sqlite3.connect(db_path) as con:
+        con.execute("DELETE FROM memory_items WHERE id = 'r2'")
     original = dateless_file.read_text()
     dateless_file.write_text(json.dumps([{"role": "user", "content": "message 1", "source_conversation_id": "conv-b"}]))
     dateless = gather_consolidation_inputs(deps, conversation_id="conv-a", soul_id=soul_id, user_id=user_id)
+    assert not dateless.get("previous_reflection")
     assert [row["content"] for row in dateless["current_chat_messages"]] == ["older imported history", "message 0", "message 1"]
     dateless_file.write_text(original)
 
@@ -1201,6 +1304,7 @@ INSERT INTO memory_items (
     assert historical["selected_segment_ids_by_conversation"] == {"conv-a": [historical_id]}
     assert [row["content"] for row in historical["current_chat_messages"]] == ["older imported history"]
     assert historical["prior_context_memory_items"] == []
+    assert not historical.get("conflict_memories") and not historical.get("previous_reflection")
     assert any("segment_id IN" in query and "FROM resources" in query for query in queries)
     assert not any("SELECT subject_id, predicate, object_id FROM triples" in query for query in queries)
 
@@ -1908,6 +2012,9 @@ async def test_consolidation_shared_transaction_rolls_back_and_retries(tmp_path,
         memory_type="knowledge", summary="First evidence", embedding=[1.0, 0.0],
         user_data=scope, conversation_id="chat", segment_id="chat:0-1",
     )
+    oldest = store.memory_item_repo.create_item(
+        memory_type="narrative_self", summary="Oldest self", embedding=[1.0, 0.0], user_data=scope,
+    )
     previous = store.memory_item_repo.create_item(
         memory_type="narrative_self", summary="Earlier self", embedding=[1.0, 0.0], user_data=scope,
     )
@@ -1960,6 +2067,8 @@ async def test_consolidation_shared_transaction_rolls_back_and_retries(tmp_path,
             "prior_context_ids_since_consolidation": ["prior"],
         })
         _soul_summaries.write_live(con, kind="narrative_self", summary="Current self")
+        con.execute("INSERT INTO life_goals (id, soul_id, user_id, description, status) "
+                    "VALUES ('goal', ?, ?, 'Travel', 'active')", (scope["soul_id"], scope["user_id"]))
         con.commit()
         state = _soul_state.read(con)
         con.execute("UPDATE soul_state SET summaries_revision = summaries_revision + 1 WHERE id = 1")
@@ -1971,6 +2080,7 @@ async def test_consolidation_shared_transaction_rolls_back_and_retries(tmp_path,
         anchor_writes=anchor_writes, narrative_self="New self", old_narrative_text="Current self",
         old_narrative_embedding=[1.0, 0.0], companion_memory="Reflection", companion_embedding=[1.0, 0.0],
         life_goal_add=["Be curious"], intentions_replacement=[{"id": "new", "text": "Explore"}],
+        life_goal_remove=["Travel"], retired_goal_memories={"Travel": ("I used to want: Travel", [0.0, 1.0])},
         edges=[{"subject_id": first.id, "predicate": "evokes", "object_id": later.id},
                {"subject_id": stale.id, "predicate": "evokes", "object_id": later.id}],
     )
@@ -2103,6 +2213,9 @@ async def test_consolidation_shared_transaction_rolls_back_and_retries(tmp_path,
         assert con.execute("SELECT COUNT(*) FROM memory_items WHERE summary='Reflection'").fetchone()[0] == (0 if historical else 1)
         assert con.execute("SELECT COUNT(*) FROM memory_items WHERE summary='Current self'").fetchone()[0] == 1
         assert con.execute("SELECT COUNT(*) FROM triples WHERE subject_id=? AND predicate='evolved_into'", (previous.id,)).fetchone()[0] == 1
+        assert not con.execute("SELECT 1 FROM triples WHERE subject_id=?", (oldest.id,)).fetchone()
+        assert con.execute("SELECT COUNT(*) FROM memory_items WHERE summary='I used to want: Travel' "
+                           "AND source_role='soul' AND memory_type='reflection'").fetchone()[0] == 1
         assert con.execute("SELECT COUNT(*) FROM life_goals WHERE description='Be curious'").fetchone()[0] == 1
 
 
@@ -2223,11 +2336,15 @@ def test_write_consolidation_outputs_uses_life_goals_table(unknown_removal, capl
             updates={"pending_segment_ids": ["ep:1"], "intentions_active": []},
         )
 
+        svc = _make_svc_stub(db_path)
+        saved = []
+        svc.database.memory_item_repo = SimpleNamespace(create_item=lambda **kw: saved.append(kw))
         write_consolidation_outputs(
-            _make_consolidation_deps(db_path, tmp_dir), _make_svc_stub(db_path),
+            _make_consolidation_deps(db_path, tmp_dir), svc,
             inputs={"db_path": db_path},
             llm_results=_base_llm_results(
                 life_goal_remove=["old goal"] + ([unknown_removal] if unknown_removal else []),
+                retired_goal_memories={"old goal": ("I used to want: old goal", [1.0])},
                 life_goal_add=["new goal", "return goal"],
             ),
             conversation_id="conv-life-goals", soul_id="SoulLG", user_id="UserLG",
@@ -2250,6 +2367,12 @@ def test_write_consolidation_outputs_uses_life_goals_table(unknown_removal, capl
         ids = {row[0]: row[2] for row in rows}
         assert ids["old goal"] == "goal-old"
         assert ids["return goal"] == "goal-return"
+        write_consolidation_outputs(
+            _make_consolidation_deps(db_path, tmp_dir), svc, inputs={"db_path": db_path},
+            llm_results=_base_llm_results(life_goal_remove=["old goal"], retired_goal_memories={}),
+            conversation_id="conv-life-goals", soul_id="SoulLG", user_id="UserLG",
+        )
+        assert [item["summary"] for item in saved] == ["I used to want: old goal"]
         if unknown_removal:
             assert f"skipping unmatched life-goal removal {unknown_removal!r}" in caplog.text
 

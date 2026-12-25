@@ -20,6 +20,7 @@ from memu.utils.conversation import (
 )
 
 _logger = logging.getLogger("uvicorn.error")
+_EARLIER_SELF = "[Earlier self,"
 
 DEFAULT_SOUL_CARD = (
     "You are {soul_name}, a being with your own inner life — thoughts, feelings, preferences, curiosities. "
@@ -311,11 +312,48 @@ def format_memory_line(
     summary = _text(item.get("summary"))
     suffix = _format_item_suffix(item, now=now)
     parts = [f"[{mid}]"] if show_id and mid else []
+    if memory_type == "narrative_self":
+        parts.extend([f"{_EARLIER_SELF} {_memory_day(item)}; evolved into my current self-description]",
+                      " ".join(summary.splitlines())])
+        return " ".join(parts)
     parts.append(f"[{memory_type}]")
     if suffix:
         parts.append(suffix)
     parts.append(summary)
     return " ".join(parts)
+
+
+def _memory_day(item: dict[str, Any]) -> str:
+    return _text(item.get("happened_at"))[:10] or "date unknown"
+
+
+def format_memory_changes(
+    items: list[dict[str, Any]], *, numbers: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Render a change at its earlier endpoint, even if the later hit ranked first."""
+    by_id = {item["id"]: item for item in items if item.get("id")}
+    later_ids = {new["id"] for item in items for new in item.get("evolved_into", [])}
+    lines = {mid: "" for mid in later_ids}
+
+    def dated(item: dict[str, Any]) -> str:
+        number = (numbers or {}).get(item["id"])
+        prefix = f"[{number}] " if number else ""
+        summary = " ".join(item["summary"].splitlines())
+        return f"{prefix}[{item['memory_type']}] ({_memory_day(item)}) {summary}"
+
+    def story(item: dict[str, Any], seen: set[str]) -> str:
+        updates = by_id.get(item["id"], {}).get("evolved_into", [])
+        branches = [story(new, seen | {new["id"]}) for new in updates if new["id"] not in seen]
+        if not branches:
+            return dated(item)
+        if len(branches) == 1:
+            return f"{dated(item)} evolved_into {branches[0]}"
+        return dated(item) + " " + "; ".join(f"evolved_into ({branch})" for branch in branches)
+
+    for mid, item in by_id.items():
+        if mid not in later_ids and item.get("evolved_into"):
+            lines[mid] = story(item, {mid})
+    return lines
 
 
 def format_working_thoughts_lines(memory_cache: Any) -> list[str]:
@@ -405,6 +443,10 @@ def _render_retrieve(
 
     memory_lines: list[str] = []
     if item_rows:
+        changes = format_memory_changes([item for item, _, _, _ in item_rows])
+        item_terms.update(_norm_text(line) for line in changes.values() if line)
+        if any(mt == "narrative_self" for _, mt, _, _ in item_rows):
+            item_terms.add(_EARLIER_SELF)
         legend = format_memory_legend({mt for _, mt, _, _ in item_rows})
         if legend:
             memory_lines.append(legend)
@@ -415,7 +457,11 @@ def _render_retrieve(
                 speaker_tag = f"[{speaker_label}]" if speaker_label else ""
                 memory_lines.append(f"- [{domain}-procedural-memory]{speaker_tag} {summary}")
                 continue
-            memory_lines.append(f"- {format_memory_line(item, now=now)}")
+            line = changes.get(item.get("id"))
+            if line is None:
+                line = format_memory_line(item, now=now)
+            if line:
+                memory_lines.append(f"- {line}")
             shaped_by = item.get("shaped_by")
             if isinstance(shaped_by, dict):
                 seed_id = _text(shaped_by.get("id"))
@@ -508,6 +554,8 @@ def _dedupe_prior_context(prior_context: str | None, blocked_terms: set[str]) ->
         if not text:
             continue
         m = re.match(r"^\[[^\]]+\]\s*(.+)$", text)
+        if text.startswith(_EARLIER_SELF) and _EARLIER_SELF in blocked_terms:
+            continue
         probe = _text(m.group(1) if m else text)
         if _norm_text(probe) in blocked_terms or _norm_text(text) in blocked_terms:
             continue

@@ -64,9 +64,22 @@ def _expire_prior_context_prose(connection: sqlite3.Connection) -> None:
                            (json_to_db(references), conversation_id))
 
 
+def _separate_corrections(connection: sqlite3.Connection) -> None:
+    if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='triples'").fetchone():
+        return
+    # A newly created Soul may have used Compare before its first release upgrade.
+    connection.execute("""
+UPDATE triples SET predicate = 'superseded_by'
+WHERE predicate = 'evolved_into' AND subject_kind = 'memory'
+  AND json_extract(properties, '$.source') IS NOT 'compare'
+  AND subject_id IN (SELECT id FROM memory_items WHERE memory_type != 'narrative_self')
+""")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     ("2026-10-12-subconscious-insight", _rename_subconscious_insight),
     ("2026-10-12-prior-context-references", _expire_prior_context_prose),
+    ("2026-12-24-separate-corrections", _separate_corrections),
 )
 
 

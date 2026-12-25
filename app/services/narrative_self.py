@@ -18,9 +18,13 @@ def snapshot_previous_narrative_self(
     session: Any | None = None,
 ) -> str:
     prev_snapshots = svc.database.memory_item_repo.list_items(
-        {"memory_type": "narrative_self", **scope}, session=session,
+        {"memory_type": "narrative_self", **scope}, include_embeddings=False, session=session,
     )
-    prev_snapshot_id = next(iter(prev_snapshots.keys()), None)
+    previous = max(
+        prev_snapshots.values(),
+        key=lambda row: (row.created_at, row.memory_ref or 0, row.id),
+        default=None,
+    )
     item = svc.database.memory_item_repo.create_item(
         resource_id=None,
         memory_type="narrative_self",
@@ -32,10 +36,10 @@ def snapshot_previous_narrative_self(
         session=session,
     )
     new_id = str(item.id)
-    if prev_snapshot_id:
+    if previous is not None:
         svc.database.triple_repo.add(
             Triple(
-                subject_id=prev_snapshot_id,
+                subject_id=previous.id,
                 subject_kind="memory",
                 predicate="evolved_into",
                 object_id=new_id,

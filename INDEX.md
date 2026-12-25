@@ -220,7 +220,7 @@ the resulting instruction through token renewal; six tools and protocol stay unc
 | `app/services/admin_routes.py` | Health/version/shutdown/diag endpoint handlers |
 | `app/services/windows_asyncio.py` | Windows plain-TCP reset cleanup using the standard Proactor teardown; subprocess transports and non-Windows event loops stay unchanged |
 | `app/services/payload.py` | Shared payload/scope/normalization helpers; `_label_owner_messages` copies proven-owner lines to the Soul's canonical `user_name`, with optional live `source_owner_id` evidence and unchanged source data/IDs |
-| `app/services/service_factory.py` | `MemoryService` cache + construction, llm profile merge, config readers, profile-aware semantic-dedupe defaults (per embedding profile; numeric config values are operator recovery overrides only) |
+| `app/services/service_factory.py` | `MemoryService` cache + construction, llm profile merge, config readers, entity similarity floors by embedding profile |
 | `app/services/retrieve_orchestration.py` | Retrieve domain helpers: query/where extraction, identity-context builder, `_run_retrieve` implementation |
 | `app/services/sqlite_scope.py` | Scoped db-path resolution, scope `WHERE` builder, state-db lookup/write wrappers |
 | `app/services/souls.py` | Canonical per-soul SQLite identity metadata, sparse JSON settings and shared local/Mentra discovery-create routes |

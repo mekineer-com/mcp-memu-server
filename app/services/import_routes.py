@@ -44,8 +44,8 @@ class ImportPreview(ImportScope):
 
 
 async def recover_memorize(runtime: Any, *, scoped: dict, cid: str | None, historical: bool = False) -> None:
-    record = (runtime._load_turn_state_and_soul_card(cid, **scoped)[0]["import_state"] if historical
-              else runtime._paid_work_state(**scoped).get("memorize_failure"))
+    state, soul_card, _ = runtime._load_turn_state_and_soul_card(cid, **scoped)
+    record = state["import_state"] if historical else runtime._paid_work_state(**scoped).get("memorize_failure")
     write_state = runtime._write_conversation_state if historical else runtime._write_retry_memorize_state
     work = (record or {}).get("segment_work", {})
     if not work:
@@ -59,7 +59,7 @@ async def recover_memorize(runtime: Any, *, scoped: dict, cid: str | None, histo
             runtime._MEMORIZE_PROGRESS, marker, active=True, phase="memorizing", current=index, total=len(work),
         )
         await svc.resume_memorize_segment(
-            segment_id=segment_id, phase=phase, user=scoped,
+            segment_id=segment_id, phase=phase, user=scoped, soul_card=soul_card,
             on_dedupe_complete=partial(memorize_endpoint.write_segment_phase, write_state,
                 conversation_id=cid, scope=scoped, segment_id=segment_id, phase="review", historical=historical),
             enforce_input_budget=historical,

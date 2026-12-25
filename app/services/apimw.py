@@ -15,7 +15,8 @@ from app.services.conversation_id import canonical_conversation_id
 from app.services.intention_state import validate_intentions
 from app.services.souls import soul_db_identity
 from app import procedural
-from app.services.turn_contract import format_memory_line, format_shaped_by_line
+from app.services.turn_contract import format_memory_changes, format_memory_line, format_shaped_by_line
+from memu.app.retrieve import add_memory_changes
 
 _main: Any = None
 
@@ -72,7 +73,8 @@ def render_prior_context(
     ids.update(reference["shaped_by"]["id"] for reference in selection if reference.get("shaped_by"))
     identity = {key: scope[key] for key in ("user_id", "soul_id")}
     pool = svc._get_database().memory_item_repo.list_items_by_ids(ids, identity) if ids else {}
-    lines = []
+    items = []
+    seen = set()
     for reference in selection:
         if reference.get("memory_type") == "procedural":
             item = procedural.get_item(procedural_db_path, domain=reference["domain"], item_id=reference["id"])
@@ -83,14 +85,30 @@ def render_prior_context(
             item = svc._model_dump_without_embeddings(row) if row is not None else None
         if item is None:
             continue
+        key = "narrative_self" if item.get("memory_type") == "narrative_self" else (item.get("domain"), item["id"])
+        if key in seen:
+            continue
+        seen.add(key)
         if reference.get("via_graph"):
             item["via_graph"] = reference["via_graph"]
-        lines.append(format_memory_line(item, now=now))
+        items.append(item)
         shaped_by = reference.get("shaped_by")
         if shaped_by and (seed := pool.get(shaped_by["id"])) is not None and seed.memory_type != "narrative_self":
-            lines.append(format_shaped_by_line({
+            item["shaped_by"] = {
                 **svc._model_dump_without_embeddings(seed), "predicate": shaped_by["predicate"],
-            }, now=now))
+            }
+    if ids:
+        add_memory_changes(items, svc._get_database(), identity, limit=len(items))
+    changes = format_memory_changes(items)
+    lines = []
+    for item in items:
+        line = changes.get(item["id"])
+        if line is None:
+            line = format_memory_line(item, now=now)
+        if line:
+            lines.append(line)
+        if item.get("shaped_by"):
+            lines.append(format_shaped_by_line(item["shaped_by"], now=now))
     return "\n".join(lines)
 
 
@@ -213,7 +231,9 @@ async def _apimw_collect_memory_items(
             candidates.append(row)
         if candidates:
             sample_size = min(apimw_random_count, len(candidates))
-            for candidate_item in random.sample(candidates, sample_size):
+            sampled = random.sample(candidates, sample_size)
+            add_memory_changes(sampled, svc.database, scope, limit=0, pool=pool)
+            for candidate_item in sampled:
                 sig = _m()._item_sig(candidate_item)
                 if not sig or sig in seen_item_sigs:
                     continue
@@ -254,8 +274,15 @@ async def _apimw_synthesize(
             continue
         items_by_id[item_id] = item
         id_map[str(counter)] = item_id
-        formatted_memory_lines.append(_m()._format_memory_line(item, show_id=True, item_id=str(counter)))
         counter += 1
+    numbers = {mid: number for number, mid in id_map.items()}
+    changes = format_memory_changes(list(items_by_id.values()), numbers=numbers)
+    for item_id, item in items_by_id.items():
+        line = changes.get(item_id)
+        if line is None:
+            line = _m()._format_memory_line(item, show_id=True, item_id=numbers[item_id])
+        if line:
+            formatted_memory_lines.append(line)
         shaped_by = item.get("shaped_by")
         if isinstance(shaped_by, dict):
             formatted_memory_lines.append(_m()._format_shaped_by_line(shaped_by))

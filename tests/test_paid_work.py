@@ -15,6 +15,24 @@ from app.services import soul_state
 from app.services import consolidation, service_factory
 
 
+@pytest.mark.asyncio
+async def test_memorize_banner_distinguishes_edits_from_memory_work(monkeypatch):
+    scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
+    marker = main._memorize_lock_key(**scope)
+    for claim in (None, False, True):
+        monkeypatch.setitem(main._FORCED_MEMORIZE_INFLIGHT, marker, claim)
+        assert (await main.memorize_progress(**scope))["memorize_running"] is (claim is not None)
+
+
+def _saved_segment(tmp_path):
+    path = tmp_path / "saved-segment.json"
+    path.write_text(json.dumps({
+        "content": [{"role": "user", "content": "A fictional garden."}],
+        "segment_background_context": "",
+    }))
+    return str(path)
+
+
 @pytest.mark.parametrize("old,new,positions,winner", [
     ({"cursor": 9}, {"cursor": 3}, {}, "old"),
     ({"cursor": 3}, {"cursor": 9}, {}, "new"),
@@ -880,7 +898,7 @@ async def test_completed_memorize_retry_reserves_reflection_before_dispatch(monk
 @pytest.mark.parametrize("waiting", [False, True])
 @pytest.mark.parametrize("fail", [False, True])
 @pytest.mark.parametrize("phase", ["dedupe", "review"])
-async def test_retry_recovers_before_completed_shortcut_and_consolidation(monkeypatch, waiting, fail, phase):
+async def test_retry_recovers_before_completed_shortcut_and_consolidation(monkeypatch, tmp_path, waiting, fail, phase):
     uid, sid, cid = "TestOwner", "TestSoul", "chat:review-retry"
     scoped = {"user_id": uid, "soul_id": sid}
     failure = {"conversation_id": cid, "paused": False, "error": "Review failed",
@@ -897,7 +915,7 @@ async def test_retry_recovers_before_completed_shortcut_and_consolidation(monkey
     engine = SavedBatchService.make_engine(scoped)
     entered, release = asyncio.Event(), asyncio.Event()
     engine.database.resource_repo.create_resource(url="saved-segment", modality="conversation",
-        local_path="saved-segment", caption=None, embedding=None, user_data=scoped,
+        local_path=_saved_segment(tmp_path), caption=None, embedding=None, user_data=scoped,
         segment_id="saved-segment", conversation_id=cid)
     async def review(state, context, **kwargs):
         assert main._paid_work_state(uid, sid)["memorize_failure"]["paused"]
@@ -1002,7 +1020,7 @@ async def test_recovery_cancel_flag_and_consolidation_interruption_preserve_targ
 
 
 @pytest.mark.asyncio
-async def test_recovery_dedupes_trailing_segment_before_soul_wide_review(monkeypatch):
+async def test_recovery_dedupes_trailing_segment_before_soul_wide_review(monkeypatch, tmp_path):
     from app.services import import_routes
     scoped = {"user_id": "TestOwner", "soul_id": "TestSoul"}
     cid = "chat:mixed-phases"
@@ -1013,18 +1031,24 @@ async def test_recovery_dedupes_trailing_segment_before_soul_wide_review(monkeyp
     engine = SavedBatchService.make_engine(scoped)
     for segment_id in ("earlier", "later"):
         engine.database.resource_repo.create_resource(url=segment_id, modality="conversation",
-            local_path=segment_id, caption=None, embedding=None, user_data=scoped,
+            local_path=_saved_segment(tmp_path), caption=None, embedding=None, user_data=scoped,
             segment_id=segment_id, conversation_id=cid)
+    refs = []
     for _ in range(10):
         item = engine.database.memory_item_repo.create_item(
             memory_type="knowledge", summary="A fictional garden", embedding=[1.0, 0.0],
             user_data=scoped, segment_id="later", source_role="user", speaker_id="user:testowner")
         engine.database.dossier_candidate_repo.add_candidate(proposed_name="Garden", item_id=item.id, where=scoped)
+        refs.append(item.memory_ref)
+    merges = "".join(f'<merged_into duplicate="[M{ref}]" keep="[M{refs[0]}]"/>' for ref in refs[1:])
+    client = SimpleNamespace(chat=AsyncMock(return_value=f"<connections>{merges}</connections>"))
+    monkeypatch.setattr(engine, "_select_chat_client", lambda *_a, **_kw: client)
     monkeypatch.setattr(engine, "generate_dynamic_category_review", AsyncMock(
         side_effect=AssertionError("Duplicate evidence must collapse before review")))
     monkeypatch.setattr(main, "_get_service_from_payload", lambda _payload, **_kwargs: engine)
     try:
         await import_routes.recover_memorize(main, scoped=scoped, cid=cid)
+        client.chat.assert_awaited_once()
         assert len(engine.database.memory_item_repo.list_items(scoped)) == 1
         assert not main._paid_work_state(**scoped)["memorize_failure"].get("segment_work")
         engine.generate_dynamic_category_review.assert_not_awaited()
@@ -1603,7 +1627,7 @@ async def test_retry_all_deleted_without_saved_work_needs_no_source_or_consolida
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail_review", [False, True])
-async def test_retry_all_deleted_finishes_real_saved_work_without_recreating_chat(monkeypatch, fail_review):
+async def test_retry_all_deleted_finishes_real_saved_work_without_recreating_chat(monkeypatch, tmp_path, fail_review):
     scoped = {"user_id": "TestOwner", "soul_id": "TestSoul"}
     uid, sid, cid = scoped["user_id"], scoped["soul_id"], "chat:deleted-saved"
     main._write_conversation_state(cid, **scoped, updates={"memorize_failure": {
@@ -1615,7 +1639,7 @@ async def test_retry_all_deleted_finishes_real_saved_work_without_recreating_cha
         user_data=scoped, segment_id="saved",
     )
     engine.database.resource_repo.create_resource(url="saved", modality="conversation",
-        local_path="saved", caption=None, embedding=None, user_data=scoped, segment_id="saved", conversation_id=cid)
+        local_path=_saved_segment(tmp_path), caption=None, embedding=None, user_data=scoped, segment_id="saved", conversation_id=cid)
     path = main._sqlite_current_path(uid, sid)
     with main._sqlite_connect(path) as con:
         con.execute("DELETE FROM conversations WHERE conversation_id = ?", (cid,))
@@ -1666,7 +1690,7 @@ async def test_retry_names_unreadable_source_without_clearing_failure(monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["success", "automatic_admission", "pre_save", "review", "historical", "retired_review"])
+@pytest.mark.parametrize("mode", ["success", "automatic_admission", "pre_save", "compare", "review", "historical", "retired_review"])
 async def test_joined_background_worker_retry_and_resource_reflection(monkeypatch, request, mode):
     from memu.app.service import MemoryService
     from pydantic import BaseModel
@@ -1726,6 +1750,13 @@ async def test_joined_background_worker_retry_and_resource_reflection(monkeypatc
         chat_model = "fictional-model"
         async def chat(self, prompt, **kwargs):
             nonlocal failed
+            if "Compare your new memories" in kwargs.get("system_prompt", ""):
+                calls.append(("compare", prompt))
+                if mode == "compare" and not failed:
+                    failed = True
+                    change_flags()
+                    raise RuntimeError("Injected Compare failure")
+                return "<connections/>"
             if prompt.startswith('{"groups"') or prompt.startswith('{\n  "groups"'):
                 groups = json.loads(prompt)["groups"]
                 calls.append(("summary", prompt))
@@ -1775,7 +1806,7 @@ async def test_joined_background_worker_retry_and_resource_reflection(monkeypatc
             processed_cursor=-1, safe=safe, resource_url="unused", chat_key=None, merged_len=len(accepted),
             force=True, sleep_stats=None, segments_dir=segments_dir, cross_memorize=True,
             final_cursors=safe["_final_cursors"])
-    if mode in {"automatic_admission", "pre_save", "review", "retired_review"}:
+    if mode in {"automatic_admission", "pre_save", "compare", "review", "retired_review"}:
         if mode == "automatic_admission":
             with monkeypatch.context() as admission:
                 rejected = AsyncMock(side_effect=RuntimeError("Injected admission failure before worker"))
@@ -1802,6 +1833,8 @@ async def test_joined_background_worker_retry_and_resource_reflection(monkeypatc
         assert sum(kind == "extract" for kind, _ in calls) == before + int(mode in {"automatic_admission", "pre_save"})
         if mode in {"review", "retired_review"}:
             assert calls == before_retry
+        if mode == "compare":
+            assert calls == before_retry + [before_retry[-1]]
         assert main._paid_work_state(**scope)["memorize_failure"] is None
     else:
         assert await run()
@@ -1815,7 +1848,7 @@ async def test_joined_background_worker_retry_and_resource_reflection(monkeypatc
     assert len(envelope["content"]) == len(accepted) == 3
     assert {row["source_message_id"] for row in envelope["content"]} == {"personal-id", "work-id", "short-id"}
     for kind, prompt in calls:
-        if kind in {"router", "extract"}:
+        if kind in {"router", "extract", "compare"}:
             assert "RAW_WORK_COMMAND" not in prompt and "OTHER SOUL SECRET" not in prompt
             assert "COMPACT WORK FOLLOW-UP" in prompt and "Short fictional update." in prompt
             assert "VERBATIM PRIOR " + quiet in prompt and "Personal conversation" in prompt
@@ -1914,7 +1947,9 @@ async def test_partial_publication_retains_only_published_files_and_retry_reuses
     routes = []
     class Router:
         chat_model = "fictional-router"
-        async def chat(self, prompt):
+        async def chat(self, prompt, *, system_prompt=None):
+            if system_prompt and "Compare your new memories" in system_prompt:
+                return "<connections/>"
             routes.append(prompt)
             return json.dumps({"episodes": [{"title": "Fictional garden", "episode_summary": "A garden.",
                 "episode_item": "A fictional garden project.", "categories": ["Garden"], "day": self.day}],
@@ -1929,7 +1964,6 @@ async def test_partial_publication_retains_only_published_files_and_retry_reuses
     extraction_failed = False
     if failure_stage.startswith("extract_"):
         svc.memorize_config.memory_types = ["profile", "knowledge"]
-        svc.memorize_config.semantic_dedupe_enabled = False
         async def extract(**kwargs):
             nonlocal extraction_failed
             source = "Second" if "Second" in kwargs["resource_text"] else "First"

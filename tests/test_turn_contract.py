@@ -768,6 +768,35 @@ def test_build_turn_prompt_renders_shaped_by_as_nested_child(predicate, include_
     assert (f"    {predicate} (today) I discovered the fictional garden" in prompt) == (not include_seed)
 
 
+def test_turn_shows_one_dated_change_and_previous_identity() -> None:
+    later = {"id": "b", "summary": "Moved to Vale", "memory_type": "profile", "happened_at": "2026-04-08"}
+    earlier = {"id": "a", "summary": "Lived in Bay", "memory_type": "profile", "happened_at": "2026-02-05",
+               "evolved_into": [later]}
+    previous = {"id": "c", "memory_type": "narrative_self", "summary": "I painted.", "happened_at": "2025-03-05"}
+    prompt = build_turn_prompt(
+        user_message="Where?", history=[],
+        prior_context="[Earlier self, 2024-01-02; evolved into my current self-description] I wrote.\n"
+                      "[profile] (2026-02-05) Lived in Bay evolved_into [profile] (2026-04-08) Moved to Vale",
+        retrieve_rag={"items": [later, earlier, previous]},
+        all_categories_summary=None, memory_cache=[], intentions_active=[],
+    )
+    assert prompt.count("evolved_into") == prompt.count(later["summary"]) == prompt.count(earlier["summary"]) == 1
+    assert prompt.index("2026-02-05") < prompt.index("evolved_into") < prompt.index("2026-04-08")
+    assert "2025-03-05" in prompt and "current self-description" in prompt
+    assert "[narrative_self]" not in prompt and "I wrote." not in prompt
+
+
+def test_change_branches_are_not_a_sequence() -> None:
+    root, first, second = [
+        {"id": mid, "memory_type": "knowledge", "summary": name, "happened_at": "2026-01-01"}
+        for mid, name in [("a", "Open questions"), ("b", "Resolved cost"), ("c", "Resolved size")]
+    ]
+    root["evolved_into"] = [first, second]
+    text = render_retrieve_context({"items": [root, first, second]})
+    assert "Resolved cost); evolved_into (" in text
+    assert text.count("Resolved size") == text.count("Open questions") == 1
+
+
 def test_build_turn_prompt_renders_superseded_suffix() -> None:
     prompt = build_turn_prompt(
         user_message="hello",

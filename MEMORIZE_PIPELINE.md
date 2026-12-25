@@ -40,7 +40,7 @@ client-owned saved source
   -> admitted conversation segment(s)
   -> memU routing + type extraction + prepared embeddings
   -> primary save WITH source checkpoint and pending/post-save markers
-  -> dedupe -> dynamic dossier review
+  -> Compare -> dynamic dossier review
   -> pending Resource evidence -> consolidation when due
   -> failures retained by stage -> explicit Retry of unfinished work
 ```
@@ -131,7 +131,7 @@ The shared grouped renderer also never derives a group sender from `[Name]`
 typed in the message body. Structured sender labels remain authoritative and
 bracketed text stays literal, for replies, extraction and reflection alike.
 Unlinked named participants retain their display labels in source context but
-remain unidentified for deterministic memory attribution and dedupe. Explicit
+remain unidentified for deterministic memory attribution and exact-repeat pruning. Explicit
 source links and model-selected declared-relationship roster references remain
 separate supported evidence; this repair does not rewrite old stored memories.
 Extraction uses raw primary message bodies, not generated speaker headings, to
@@ -243,7 +243,7 @@ source days, not broadened by background-only dates. The default type registry i
 `src/memu/prompts/memory_type/__init__.py`; speaker attribution is in
 `memorize_speakers.py`. Preparation/model work is not the primary commit.
 `memorize_parsing._parse_memory_type_response_xml` preserves literal less-than
-signs inside content, replacement facts, entity names/types and category labels,
+signs inside content, entity names/types and category labels,
 including `a<b`, without repairing structural XML. Extraction retains unknown
 entity references as literal text; dossier/reflection parsers reject them.
 Quote-aware tag shielding leaves attributes to XML validation. CDATA, comments
@@ -258,13 +258,12 @@ one all-or-nothing transaction for the whole request.
 
 | Boundary | Owner and durable result |
 | --- | --- |
-| Before primary save | `_prepare_plan` prepares embeddings/supersession work. MCP segment files/manifest exist, but no committed Resource yet proves acceptance. Preparation may repeat on Retry. |
+| Before primary save | `_prepare_plan` prepares embeddings. MCP segment files/manifest exist, but no committed Resource yet proves acceptance. Preparation may repeat on Retry. |
 | Primary SQLite save | `_memorize_categorize_items` -> `_process_plan` writes Resource, episode/generalized items, filing links/candidates and associated triples. Before `session.commit`, `on_segment_saved` calls MCP `publish_job` in that **same session**: primary source cursors, pending segment ID and `segment_work[segment_id]="dedupe"` become durable with those memories. Historical cursor/pending work goes into `import_state` instead. |
-| Post-save dedupe | `memorize_dedupe._memorize_dedupe_merge` commits merges and `on_dedupe_complete`'s MCP `"review"` phase together in its own transaction. The primary save already exists. |
+| Compare (checkpoint: `dedupe`) | Compare new memories together and against three Past matches each. The extraction model sees the conversation or photo caption. No call without a pair. `memorize_dedupe._memorize_dedupe_merge` commits decisions and the MCP `review` phase together. |
 | Post-save dynamic dossier review | `_memorize_persist_and_index` prepares/generates/applies candidate decisions, committing each applied decision. MCP clears completed phase work only after successful postprocessing. A later failure does not undo earlier saves or review decisions. |
 
-Correction preparation fails on an invalid old-fact embedding before the primary
-save; a valid vector with no matching fact still creates the new memory normally.
+Retry reloads saved conversation evidence. Corrections use supplied IDs, not a second embedding of a guessed old claim.
 Memory deletion removes graph edges by their current memory endpoints, not by
 historical `source_memory_id`. Deleting a merged-away predecessor cannot erase a
 mention now owned by its survivor; deleting that survivor still removes the edge.
@@ -350,9 +349,9 @@ not an automatically substituted copy of their previous text.
 
 ### Atomic Edit Admission
 
-Stored-memory merging occurs only in Memorize dedupe, including image filing
+Stored-memory merging occurs only in Compare, including image filing
 and dedupe-phase Retry. Supported MCP entrypoints retain the Soul-wide claim
-through correction preparation, saving and dedupe; conversation IDs do not
+through saving and comparison; conversation IDs do not
 create separate writers. Reply/intention and APImw publication can overlap but
 only create memories, not merge correction targets. These process-local claims
 do not serialize direct engine/repository use or a second server process.

@@ -42,7 +42,7 @@ async def test_prior_context_renders_current_scoped_rows_without_consuming_selec
     repo.hard_delete_item(deleted.id, where=scope)
     repo.update_item(item_id=merged.id, merged_into=last.id)
     svc.database.triple_repo.add(Triple(subject_id=superseded.id, subject_kind="memory",
-        predicate="evolved_into", object_id=last.id, object_kind="memory"), user_data=scope)
+        predicate="superseded_by", object_id=last.id, object_kind="memory"), user_data=scope)
     sidecar = tmp_path / "procedural.db"
     with sqlite3.connect(sidecar) as con:
         procedural.ensure_schema(con)
@@ -101,6 +101,39 @@ def test_prior_context_refuses_nonreference_state_before_writes(invalid):
         main._write_conversation_state(cid, **scope, updates={"prior_context": invalid, "memory_cache": ["Must not save"]})
     assert failure.value.status_code == 400
     assert main._load_turn_state_and_soul_card(cid, **scope)[0] == before
+
+
+@pytest.mark.asyncio
+async def test_apimw_synthesis_and_old_only_selection_keep_current_change(tmp_path, monkeypatch):
+    scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
+    svc = SavedBatchService.make_engine(scope)
+    earlier, later, keeper = [
+        svc.database.memory_item_repo.create_item(
+            memory_type="profile", summary=place, embedding=[1., 0.], user_data=scope,
+            happened_at=datetime(2026, 2, day, 12, tzinfo=UTC),
+        ) for day, place in enumerate(["Lived in Grove", "Moved to Bay", "Now in Bay Town"], 1)
+    ]
+    svc.database.triple_repo.add(Triple(subject_id=earlier.id, subject_kind="memory",
+        predicate="evolved_into", object_id=later.id, object_kind="memory"), user_data=scope)
+    items = [svc._model_dump_without_embeddings(item) for item in (later, earlier)]
+    items[1]["evolved_into"] = [items[0].copy()]
+    async def chat(prompt, **_kwargs):
+        assert prompt.count("evolved_into") == prompt.count(earlier.summary) == prompt.count(later.summary) == 1
+        assert prompt.index("[2]") < prompt.index("evolved_into") < prompt.index("[1]")
+        return '{"prior_context":["2"]}'
+
+    monkeypatch.setattr(svc, "chat", chat)
+    monkeypatch.setattr(main, "_require_soul_active", lambda *_args: None)
+    result, _, ids = await apimw._apimw_synthesize(
+        svc, combined_items=items, state_row={"intentions_active": []}, segment_text="Travel", current_message_text="Where?",
+        conversation_id="chat:travel", scope=scope, **scope,
+    )
+    svc.database.memory_item_repo.update_item(item_id=later.id, merged_into=keeper.id)
+    prior = apimw.render_prior_context(
+        [{"id": ids[result["prior_context"][0]]}] * 2, svc=svc, scope=scope, procedural_db_path=tmp_path / "unused",
+    )
+    assert prior.index("2026-02-01") < prior.index("evolved_into") < prior.index("2026-02-03")
+    assert prior.count(earlier.summary) == prior.count(keeper.summary) == 1 and later.summary not in prior
 
 
 def test_prior_context_normalizes_identifiers_without_mutating_input():

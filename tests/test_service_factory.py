@@ -193,25 +193,6 @@ def test_embedding_profile_is_managed_by_openalma(tmp_path) -> None:
     assert database["metadata_store"]["embedding_profile"] == "gemini-embedding-2:3072"
 
 
-def test_semantic_dedupe_threshold_uses_profile_default_or_operator_override() -> None:
-    assert service_factory._semantic_dedupe_threshold("text-embedding-3-large:3072") == 0.89
-    assert service_factory._semantic_dedupe_threshold("gemini-embedding-2:3072") == 0.90
-    assert service_factory._semantic_dedupe_threshold("gemini-embedding-2:3072", 0.95) == 0.95
-    with pytest.raises(HTTPException, match="No semantic dedupe threshold") as exc_info:
-        service_factory._semantic_dedupe_threshold("unknown:3072")
-    assert exc_info.value.status_code == 503
-    with pytest.raises(RuntimeError, match="default.*number"):
-        service_factory._semantic_dedupe_threshold("gemini-embedding-2:3072", True)
-    assert service_factory._semantic_dedupe_settings(
-        "gemini-embedding-2:3072",
-        {"semantic_dedupe_enabled": False, "semantic_dedupe_similarity_threshold": True},
-    ) == (False, None)
-    with pytest.raises(HTTPException, match="No semantic dedupe threshold"):
-        service_factory._semantic_dedupe_settings(
-            "unknown:3072", {"semantic_dedupe_enabled": False}
-        )
-
-
 def test_entity_similarity_floor_follows_embedding_profile() -> None:
     assert service_factory._entity_similarity_floor("text-embedding-3-large:3072") == 0.30
     assert service_factory._entity_similarity_floor("gemini-embedding-2:3072") == 0.62
@@ -289,7 +270,6 @@ def test_get_service_from_payload_passes_claude_code_settings(monkeypatch: pytes
         "categories": {"category_summary_target_words": 275},
         "memorize": {
             "background_extra_messages_tokens": 321,
-            "semantic_dedupe_enabled": False,
         },
         "claude_code": server_mode,
         "claude_code_model": "claude-opus-4-7",
@@ -311,7 +291,7 @@ def test_get_service_from_payload_passes_claude_code_settings(monkeypatch: pytes
             "embedding_profile": "client-embedding:12",
         }},
         "blob_config": {"resources_dir": "/untrusted/resources"},
-        "memorize_config": {"semantic_dedupe_similarity_threshold": "banana", "enforce_input_budget": False},
+        "memorize_config": {"enforce_input_budget": False},
         "user_config": {"user_name": "RequestNameMustNotWin"},
         **({"claude_code": request_mode} if request_mode is not None else {}),
     }
@@ -378,8 +358,6 @@ def test_get_service_from_payload_passes_claude_code_settings(monkeypatch: pytes
     assert captured["memorize_config"]["background_extra_messages_tokens"] == 321
     assert captured["memorize_config"]["dynamic_category_cluster_size"] == 10
     assert captured["memorize_config"]["category_summary_target_words"] == 275
-    assert captured["memorize_config"]["semantic_dedupe_enabled"] is False
-    assert "semantic_dedupe_similarity_threshold" not in captured["memorize_config"]
     assert captured["cutover_scope"] == {"user_id": "u", "soul_id": "echo"}
     assert captured["database_config"]["metadata_store"]["embedding_profile"] == "gemini-embedding-2:3072"
     assert captured["database_config"]["metadata_store"]["dsn"] == "sqlite:///:memory:"

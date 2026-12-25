@@ -3189,12 +3189,14 @@ def _saved_memorize_payload(cid: str, user_id: str, soul_id: str, failure: dict 
 
 @app.get("/memorize/progress", operation_id="memorize_progress")
 async def memorize_progress(user_id: str = "", soul_id: str = ""):
-    return _memorize_endpoint.memorize_progress_endpoint(
+    progress = _memorize_endpoint.memorize_progress_endpoint(
         user_id,
         soul_id,
         memorize_lock_key=_memorize_lock_key,
         memorize_progress=_MEMORIZE_PROGRESS,
     )
+    progress["memorize_running"] = _FORCED_MEMORIZE_INFLIGHT.get(_memorize_lock_key(user_id, soul_id)) is not None
+    return progress
 
 
 @app.post("/memorize/cancel", operation_id="memorize_cancel")

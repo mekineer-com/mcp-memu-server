@@ -29,10 +29,6 @@ _STEP_MODEL_TO_RETRIEVE_PROFILE_FIELD: dict[str, str] = {
 _VALID_STEP_MODEL_KEYS: set[str] = set(_STEP_MODEL_TO_MEMORIZE_PROFILE_FIELD) | set(_STEP_MODEL_TO_RETRIEVE_PROFILE_FIELD) | {
     "consolidation"
 }
-_SEMANTIC_DEDUPE_THRESHOLDS = {
-    "text-embedding-3-large:3072": 0.89,
-    "gemini-embedding-2:3072": 0.90,
-}
 _ENTITY_SIMILARITY_FLOORS = {
     "text-embedding-3-large:3072": 0.30,
     "gemini-embedding-2:3072": 0.62,
@@ -155,26 +151,6 @@ def _consolidation_interval_days_from_cfg(cfg: Mapping[str, Any] | None) -> int:
     return _cfg_int(cfg, "consolidation_interval_days", 7, minimum=1)
 
 
-def _semantic_dedupe_threshold(profile: str, configured: Any = "default") -> float:
-    if configured is None or str(configured).strip().lower() == "default":
-        try:
-            return _SEMANTIC_DEDUPE_THRESHOLDS[profile]
-        except KeyError as exc:
-            raise HTTPException(
-                status_code=503,
-                detail=f"No semantic dedupe threshold is calibrated for embedding profile {profile!r}",
-            ) from exc
-    if isinstance(configured, bool):
-        raise RuntimeError("memorize.semantic_dedupe_similarity_threshold must be 'default' or a number")
-    try:
-        threshold = float(configured)
-    except (TypeError, ValueError) as exc:
-        raise RuntimeError("memorize.semantic_dedupe_similarity_threshold must be 'default' or a number") from exc
-    if not 0.0 <= threshold <= 1.0:
-        raise RuntimeError("memorize.semantic_dedupe_similarity_threshold must be between 0 and 1")
-    return threshold
-
-
 def _entity_similarity_floor(profile: str) -> float:
     try:
         return _ENTITY_SIMILARITY_FLOORS[profile]
@@ -183,18 +159,6 @@ def _entity_similarity_floor(profile: str) -> float:
             status_code=503,
             detail=f"No entity similarity floor is calibrated for embedding profile {profile!r}",
         ) from exc
-
-
-def _semantic_dedupe_settings(profile: str, config: Mapping[str, Any]) -> tuple[bool, float | None]:
-    if profile not in _SEMANTIC_DEDUPE_THRESHOLDS:
-        _semantic_dedupe_threshold(profile)
-    enabled = bool(config.get("semantic_dedupe_enabled", True))
-    if not enabled:
-        return False, None
-    return True, _semantic_dedupe_threshold(
-        profile,
-        config.get("semantic_dedupe_similarity_threshold", "default"),
-    )
 
 
 def _merge_llm_profiles(
@@ -424,15 +388,6 @@ def _get_service_from_payload(
         memorize_config["min_chunk_tokens"] = min_chunk_tokens
         memorize_config["enforce_input_budget"] = True
         mem_cfg = config.get("memorize") if isinstance(config.get("memorize"), dict) else {}
-        embedding_profile = str(
-            ((database_config or {}).get("metadata_store") or {}).get("embedding_profile") or ""
-        ).strip()
-        dedupe_enabled, dedupe_threshold = _semantic_dedupe_settings(embedding_profile, mem_cfg)
-        memorize_config["semantic_dedupe_enabled"] = dedupe_enabled
-        if dedupe_threshold is not None:
-            memorize_config["semantic_dedupe_similarity_threshold"] = dedupe_threshold
-        else:
-            memorize_config.pop("semantic_dedupe_similarity_threshold", None)
         for passthrough_key in (
             "enable_confidence_normalization",
             "background_extra_messages_tokens",

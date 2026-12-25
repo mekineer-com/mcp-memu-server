@@ -3494,7 +3494,9 @@ async def test_apimw_random_items_request_active_only(monkeypatch: pytest.Monkey
                     ]}
 
     monkeypatch.setattr(main, "_apimw_retrieve_items", _fake_retrieve_items)
-    svc = SimpleNamespace(database=SimpleNamespace(memory_item_repo=_Repo()))
+    svc = SimpleNamespace(database=SimpleNamespace(
+        memory_item_repo=_Repo(), triple_repo=SimpleNamespace(resolved_memory_edges=lambda *_args: []),
+    ))
 
     result = await main._apimw_collect_memory_items(
         svc,

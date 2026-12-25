@@ -3623,6 +3623,7 @@ def test_snapshot_finalize_queues_existing_workflow_and_conflicts(
     assert conflict.status_code == 409
     assert len(calls["image_memorize"]) == 1
     assert calls["image_memorize"][0]["modality"] == "image"
+    assert calls["image_memorize"][0]["soul_card"] == calls["narrative"]
     assert calls["image_memorize"][0]["caption"] == "A fictional magenta square."
     saved_history = conversation_sources.load_mentra_history_snapshot(
         storage_dir=tmp_path, **scope, conversation_id=conversation_sources.MENTRA_CONVERSATION_ID,

@@ -6,6 +6,30 @@ import pytest
 import migrate_release
 
 
+def test_only_legacy_corrections_change_predicate(tmp_path, monkeypatch):
+    database = tmp_path / "FictionalSoul.db"
+    monkeypatch.setattr(migrate_release, "_initialize_schema", lambda *_args: None)
+    with sqlite3.connect(database) as con:
+        con.execute("CREATE TABLE memory_items (id TEXT, memory_type TEXT, extra JSON)")
+        con.execute("CREATE TABLE triples (subject_id TEXT, subject_kind TEXT, predicate TEXT, properties JSON)")
+        con.executemany("INSERT INTO memory_items VALUES (?, ?, '{}')", [
+            ("mistake", "knowledge"), ("growth", "narrative_self"), ("change", "profile"),
+        ])
+        con.executemany("INSERT INTO triples VALUES (?, 'memory', 'evolved_into', ?)", [
+            ("mistake", None), ("growth", "{}"), ("change", '{"source":"compare"}'),
+        ])
+    migrate_release.migrate_database(database, "fictional-profile")
+    with sqlite3.connect(database) as con:
+        con.execute("INSERT INTO triples VALUES ('later', 'memory', 'evolved_into', '{}')")
+        con.execute("INSERT INTO memory_items VALUES ('later', 'profile', '{}')")
+    migrate_release.migrate_database(database, "fictional-profile")
+    with sqlite3.connect(database) as con:
+        assert dict(con.execute("SELECT subject_id, predicate FROM triples")) == {
+            "mistake": "superseded_by", "growth": "evolved_into",
+            "change": "evolved_into", "later": "evolved_into",
+        }
+
+
 def test_prior_context_upgrade_expires_only_legacy_queue_and_preserves_evidence(tmp_path, monkeypatch):
     database = tmp_path / "FictionalSoul.db"
     selection = [{"id": "selected-memory", "shaped_by": {"id": "seed", "predicate": "evokes"}},
