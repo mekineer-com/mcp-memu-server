@@ -57,7 +57,10 @@ def _input_context(context: dict[str, int] | None, prompt: int, overhead: int, s
 
 
 def _invalidate_unsettled_context(receipt: dict[str, Any]) -> None:
-    if receipt["submission"] != "not_submitted" and not receipt.get("native_result"):
+    # Cancel can abandon a tool-free recap. Keep its last estimate, including
+    # the submitted control and any observed output, not a fabricated usage.
+    if (receipt.get("purpose") != "recap" and receipt["submission"] != "not_submitted"
+            and not receipt.get("native_result")):
         receipt["context"] = None
 
 
@@ -220,7 +223,8 @@ def _native_status(runtime: Any, cid: str, scope: dict[str, str],
         if known_error:
             receipt["submission"] = "recorded"
             receipt["input_recorded"] = True
-    if not live and not unsubmitted and not receipt.get("native_result") and receipt["status"] != "complete":
+    if (not live and not unsubmitted and not receipt.get("native_result")
+            and receipt["status"] != "complete" and receipt.get("purpose") != "recap"):
         receipt = {**receipt, "context": None}
     if idle is True and not receipt.get("writer_exited"):
         receipt = {**receipt, "writer_exited": True}
@@ -695,7 +699,10 @@ def register_atomic_chat_routes(app: FastAPI, *, runtime: Any) -> None:
                     raise HTTPException(status_code=409, detail="Saved turn purpose does not match")
                 if previous["turn_id"] == body.turn_id and previous["status"] == "complete":
                     raise HTTPException(status_code=409, detail="This turn is complete; recover it through chat/status without another call")
-                if previous["status"] in {"prepared", "running", "uncertain"} and body.purpose != "recap":
+                abandoned_recap = (previous["purpose"] == "recap" and previous["status"] == "uncertain"
+                                   and body.operation == "continue")
+                if (previous["status"] in {"prepared", "running", "uncertain"}
+                        and body.purpose != "recap" and not abandoned_recap):
                     raise HTTPException(status_code=409, detail="The previous outcome is unknown. Do not replay it; close out after writer exit.")
             exists = claude_session_path(workspace, native_id).exists()
             if body.operation == "new" and (exists or (previous and previous.get("initialized"))):

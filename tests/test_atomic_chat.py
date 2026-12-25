@@ -676,6 +676,42 @@ async def test_cancel_preserves_only_settled_context(chat_runtime, monkeypatch, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["cancel", "restart"])
+async def test_abandoned_recap_keeps_context_for_new_reply(chat_runtime, interruption):
+    scope = {"user_id": "TestOwner", "soul_id": "Birch"}
+    cid = "chat:atomic-sitting"
+    auth = "Bearer fictional-secret"
+    await read(await chat_runtime.endpoint(request(), authorization=auth))
+    before = atomic_chat._native_status(main, cid, scope)
+    recap = request(operation="continue", purpose="recap", system_prompt=None, bridge_url=None,
+                    turn_id="recap-1", overhead_tokens=0)
+    response = await chat_runtime.endpoint(recap, authorization=None)
+    if interruption == "cancel":
+        chat_runtime.services[-1].cancel_at = "during"
+        with pytest.raises(asyncio.CancelledError):
+            await read(response)
+    else:
+        await read(response)
+        saved = atomic_chat._native_state(main, cid, scope)["atomic_native_turn"]
+        saved.update(status="running", submission="unknown", input_recorded=False)
+        saved.pop("text")
+        saved.pop("native_result")
+        atomic_chat._save_receipt(main, cid, scope, saved, main._sqlite_current_path(**scope))
+    status = atomic_chat._native_status(main, cid, scope)
+    assert status["writer_idle"] is True and status["turn"]["status"] == "uncertain"
+    assert status["context"] == {
+        **before["context"], "estimated_tokens": before["context"]["estimated_tokens"]
+        + recap.prompt_tokens + atomic_chat._block_tokens({"type": "text", "text": "reply"}),
+    }
+    with pytest.raises(HTTPException, match="previous outcome is unknown"):
+        await chat_runtime.endpoint(request(operation="retry", system_prompt=None), authorization=auth)
+    reply = await read(await chat_runtime.endpoint(
+        request(operation="continue", system_prompt=None, turn_id="turn-2"), authorization=auth))
+    assert reply[-1]["type"] == "complete" and reply[0]["session_id"] == before["session_id"]
+    assert sum(len(service.calls) for service in chat_runtime.services) == 3
+
+
+@pytest.mark.asyncio
 async def test_new_then_resume_uses_server_binding_and_tool_free_recap(chat_runtime):
     first = await read(await chat_runtime.endpoint(request(), authorization="Bearer fictional-secret"))
     await asyncio.sleep(0)
@@ -998,7 +1034,8 @@ async def test_failed_initialization_retries_same_id_with_presence(chat_runtime,
 
 
 @pytest.mark.asyncio
-async def test_uncertain_submission_only_admits_same_session_recap(chat_runtime, monkeypatch):
+@pytest.mark.parametrize("interrupt_recap", [False, True])
+async def test_uncertain_submission_only_admits_same_session_recap(chat_runtime, monkeypatch, interrupt_recap):
     def failed_once(payload, *, operation):
         service = chat_runtime.factory(payload, operation=operation)
         if len(chat_runtime.services) == 1:
@@ -1011,8 +1048,14 @@ async def test_uncertain_submission_only_admits_same_session_recap(chat_runtime,
     with pytest.raises(HTTPException, match="outcome is unknown"):
         await chat_runtime.endpoint(request(operation="retry", system_prompt=None, prompt=control),
                                     authorization="Bearer fictional-secret")
-    await read(await chat_runtime.endpoint(request(operation="continue", system_prompt=None,
-        purpose="recap", turn_id="recap-1"), authorization=None))
+    response = await chat_runtime.endpoint(request(operation="continue", system_prompt=None,
+        purpose="recap", turn_id="recap-1"), authorization=None)
+    if interrupt_recap:
+        chat_runtime.services[-1].cancel_at = "during"
+        with pytest.raises(asyncio.CancelledError):
+            await read(response)
+    else:
+        await read(response)
     saved = atomic_chat._native_state(main, "chat:atomic-sitting", {"user_id":"TestOwner", "soul_id":"Birch"})["atomic_native_turn"]
     assert saved["uncertain_turn"]["turn_id"] == "turn-1"
     assert saved["uncertain_turn"]["status"] == "uncertain"
@@ -1025,6 +1068,9 @@ async def test_uncertain_submission_only_admits_same_session_recap(chat_runtime,
         assert earlier.status_code == 200 and earlier.json()["turn"]["status"] == "uncertain"
     with pytest.raises(HTTPException, match="ordinary outcome remains unknown"):
         await chat_runtime.endpoint(request(operation="retry", system_prompt=None), authorization="Bearer fictional-secret")
+    with pytest.raises(HTTPException, match="ordinary outcome remains unknown"):
+        await chat_runtime.endpoint(request(operation="continue", system_prompt=None, turn_id="turn-2"),
+                                    authorization="Bearer fictional-secret")
     assert sum(len(service.calls) for service in chat_runtime.services) == 2
 
 

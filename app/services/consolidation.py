@@ -780,6 +780,7 @@ def _remap_edges_with_memory_ids(
 
 
 _ACTIVE_MEMORY = """
+  AND memory_type != 'narrative_self'
   AND (merged_into IS NULL OR TRIM(merged_into) = '')
   AND NOT EXISTS (
     SELECT 1 FROM triples t
@@ -1035,7 +1036,7 @@ ORDER BY updated_at ASC, id ASC
                     f"""
 SELECT id, memory_ref, summary, memory_type, happened_at, created_at
 FROM memory_items
-WHERE soul_id = ? AND user_id = ? AND conversation_id = ? AND segment_id = ? AND memory_type NOT IN ('narrative_self')
+WHERE soul_id = ? AND user_id = ? AND conversation_id = ? AND segment_id = ?
 {_ACTIVE_MEMORY}
 ORDER BY created_at ASC, id ASC
 """,

@@ -329,11 +329,12 @@ def _memory_day(item: dict[str, Any]) -> str:
 
 def format_memory_changes(
     items: list[dict[str, Any]], *, numbers: dict[str, str] | None = None,
+    now: datetime | None = None, main_item_ids: set[str] | None = None,
 ) -> dict[str, str]:
     """Render a change at its earlier endpoint, even if the later hit ranked first."""
     by_id = {item["id"]: item for item in items if item.get("id")}
     later_ids = {new["id"] for item in items for new in item.get("evolved_into", [])}
-    lines = {mid: "" for mid in later_ids}
+    lines: dict[str, str] = {}
 
     def dated(item: dict[str, Any]) -> str:
         if "summary" not in item and item.get("memory_ref"):
@@ -344,7 +345,17 @@ def format_memory_changes(
         return f"{prefix}[{item['memory_type']}] ({_memory_day(item)}) {summary}"
 
     def story(item: dict[str, Any], seen: set[str]) -> str:
-        updates = by_id.get(item["id"], {}).get("evolved_into", [])
+        mid = item["id"]
+        full = by_id.get(mid, item)
+        if mid not in lines:
+            lines[mid] = ""
+            # The edge payload may omit the association carried by the ranked hit.
+            association = full.get("shaped_by")
+            if len(seen) > 1 and isinstance(association, dict) and (
+                not main_item_ids or _text(association.get("id")) not in main_item_ids
+            ):
+                related.append(format_shaped_by_line(association, now=now))
+        updates = full.get("evolved_into", [])
         branches = [story(new, seen | {new["id"]}) for new in updates if new["id"] not in seen]
         if not branches:
             return dated(item)
@@ -352,9 +363,12 @@ def format_memory_changes(
             return f"{dated(item)} evolved_into {branches[0]}"
         return dated(item) + " " + "; ".join(f"evolved_into ({branch})" for branch in branches)
 
-    for mid, item in by_id.items():
-        if mid not in later_ids and item.get("evolved_into"):
-            lines[mid] = story(item, {mid})
+    # Visit roots first, then start a story for any unreached cycle.
+    for mid in sorted(by_id, key=later_ids.__contains__):
+        if mid not in lines and by_id[mid].get("evolved_into"):
+            related: list[str] = []
+            line = story(by_id[mid], {mid})
+            lines[mid] = "\n".join([line, *related])
     return lines
 
 
@@ -445,7 +459,7 @@ def _render_retrieve(
 
     memory_lines: list[str] = []
     if item_rows:
-        changes = format_memory_changes([item for item, _, _, _ in item_rows])
+        changes = format_memory_changes([item for item, _, _, _ in item_rows], now=now, main_item_ids=main_item_ids)
         item_terms.update(_norm_text(line) for line in changes.values() if line)
         if any(mt == "narrative_self" for _, mt, _, _ in item_rows):
             item_terms.add(_EARLIER_SELF)
@@ -462,14 +476,17 @@ def _render_retrieve(
             line = changes.get(item.get("id"))
             if line is None:
                 line = format_memory_line(item, now=now)
-            if line:
-                memory_lines.append(f"- {line}")
+            if not line:
+                continue
+            memory_lines.append(f"- {line}")
             shaped_by = item.get("shaped_by")
             if isinstance(shaped_by, dict):
                 seed_id = _text(shaped_by.get("id"))
                 if seed_id and seed_id in main_item_ids:
                     continue
-                memory_lines.append(format_shaped_by_line(shaped_by, now=now))
+                association = format_shaped_by_line(shaped_by, now=now)
+                memory_lines.append(association)
+                item_terms.add(_norm_text(f"{line}\n{association}"))
 
     return (
         "\n".join(category_lines),
@@ -551,11 +568,12 @@ def _dedupe_prior_context(prior_context: str | None, blocked_terms: set[str]) ->
         return prior
 
     kept: list[str] = []
-    for line in prior.splitlines():
+    # Keep indented associations with their parent when filtering duplicate memories.
+    for line in re.split(r"\n(?!    )", prior):
         text = _text(line)
         if not text:
             continue
-        m = re.match(r"^\[[^\]]+\]\s*(.+)$", text)
+        m = re.match(r"^\[[^\]]+\]\s*(?:\([^)]+\)\s+)?(.+)$", text, re.DOTALL)
         if text.startswith(_EARLIER_SELF) and _EARLIER_SELF in blocked_terms:
             continue
         probe = _text(m.group(1) if m else text)

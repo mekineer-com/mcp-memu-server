@@ -807,6 +807,49 @@ def test_change_branches_are_not_a_sequence() -> None:
     assert text.count("Resolved size") == text.count("Open questions") == 1
 
 
+def test_turn_keeps_unrooted_change_cycle_alongside_normal_story():
+    items = [
+        {"id": str(mid), "memory_type": "profile", "summary": place, "happened_at": "2026-01-01"}
+        for mid, place in enumerate(("Elm", "Oak", "Grove", "Bay", "Vale"), 1)
+    ]
+    for old, new in ((0, 1), (2, 3), (3, 4), (4, 2)):
+        items[old]["evolved_into"] = [items[new].copy()]
+    text = render_retrieve_context({"items": items})
+    assert all(text.count(item["summary"]) == 1 for item in items)
+    assert "Elm evolved_into" in text
+
+
+@pytest.mark.parametrize("later_first", [False, True])
+def test_turn_keeps_folded_association_with_its_story(later_first):
+    later = {"id": "b", "memory_type": "episode", "summary": "Walked home"}
+    earlier = {"id": "a", "memory_type": "profile", "summary": "Took the ferry", "evolved_into": [later.copy()]}
+    later["shaped_by"] = {"id": "seed", "predicate": "caused_by", "summary": "Lost the ticket"}
+    other = {"id": "x", "memory_type": "knowledge", "summary": "Picked apples"}
+    items = [later, other, earlier] if later_first else [earlier, other, later]
+    text = render_retrieve_context({"items": items})
+    assert "Walked home\n    caused_by Lost the ticket" in text
+    assert text.count("Lost the ticket") == text.count("Walked home") == 1
+
+
+@pytest.mark.parametrize("with_relation", [False, True])
+def test_prior_context_dedupes_dated_memory_and_keeps_other_associations_nested(with_relation):
+    cabin = {"id": "a", "memory_type": "profile", "summary": "Rented a cabin",
+             "happened_at": "2026-01-01T12:00:00Z"}
+    prior = "[profile] (6 months ago) Rented a cabin"
+    if with_relation:
+        cabin["shaped_by"] = {"id": "seed", "predicate": "evokes", "summary": "Open skies"}
+        prior += "\n    evokes Open skies"
+    prompt = build_turn_prompt(
+        user_message="Travel?", history=[], now=datetime(2026, 7, 1, 12, tzinfo=timezone.utc),
+        prior_context=prior + "\n[episode] (today) Walked home\n    caused_by (today) Lost the ticket",
+        retrieve_rag={"items": [cabin]},
+        all_categories_summary=None, memory_cache=[], intentions_active=[],
+    )
+    assert prompt.count("Rented a cabin") == 1
+    assert prompt.count("evokes Open skies") == int(with_relation)
+    assert "Walked home\n    caused_by (today) Lost the ticket" in prompt
+
+
 def test_build_turn_prompt_renders_superseded_suffix() -> None:
     prompt = build_turn_prompt(
         user_message="hello",

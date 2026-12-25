@@ -106,7 +106,7 @@ mcp-memu-server/
 | `/integration/atomic/chat_profile` | GET | Scoped `api`/`claude_code` profile with required usable capacity; API settings include credentials (do not log). CLI metadata includes `admission_error` (empty when ready), without API settings. Helper refusal is enforced at model admission, not reads or saved-recap publication. Paused Soul returns 409. |
 | `/integration/atomic/prompt_log` | POST | Atomic prompt-log sink (writes to `mcp-memu-server.log` when `debug.log_prompts` enabled) |
 | `/integration/atomic/atoms` | GET | Paginated atom list with canonical dossier metadata; `category_id`/`tag_id` filter, `cursor` pagination |
-| `/integration/atomic/memory-links` | POST | Add/remove a directed or symmetric memory link by numeric references. Scoped by user and Soul; exact memory reads return `memory_links`. |
+| `/integration/atomic/memory-links` | POST | Add/remove a directed or symmetric memory link by numeric references. Scoped by user and Soul; exact reads and memory search hits include connected references in `memory_links`. |
 | `/integration/atomic/memories` | POST | Gated human creation: body `user_id`, `soul_id`, `text`, optional `day` (YYYY-MM-DD, today or earlier); saves approved knowledge |
 | `/integration/atomic/memories/from-chat` | POST | Same gate and trusted scope/text, plus required `memory_type` (profile, behavior, social, knowledge, episode), optional `source_role` (soul, user, peer, entity, environment), and optional `day` for all five types. Saves pending; returns the committed node with canonical `id` and stable `memory_ref`. Atomic owns replay and change publication. |
 | `/integration/atomic/tags` | GET | Category/tag list with kind, activity state, and counts |

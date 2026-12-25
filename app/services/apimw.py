@@ -99,14 +99,15 @@ def render_prior_context(
             }
     if ids:
         add_memory_changes(items, svc._get_database(), identity, limit=len(items))
-    changes = format_memory_changes(items)
+    changes = format_memory_changes(items, now=now)
     lines = []
     for item in items:
         line = changes.get(item["id"])
         if line is None:
             line = format_memory_line(item, now=now)
-        if line:
-            lines.append(line)
+        if not line:
+            continue
+        lines.append(line)
         if item.get("shaped_by"):
             lines.append(format_shaped_by_line(item["shaped_by"], now=now))
     return "\n".join(lines)
@@ -281,8 +282,9 @@ async def _apimw_synthesize(
         line = changes.get(item_id)
         if line is None:
             line = _m()._format_memory_line(item, show_id=True, item_id=numbers[item_id])
-        if line:
-            formatted_memory_lines.append(line)
+        if not line:
+            continue
+        formatted_memory_lines.append(line)
         shaped_by = item.get("shaped_by")
         if isinstance(shaped_by, dict):
             formatted_memory_lines.append(_m()._format_shaped_by_line(shaped_by))

@@ -98,9 +98,13 @@ def _seed_atomic_spans(connection: sqlite3.Connection) -> None:
     # Older releases recorded the covered dates in segment filenames, not the run clock.
     days: dict[tuple[str, str], str] = {}
     for uid, sid, path in connection.execute("""
-        SELECT user_id, soul_id, local_path FROM resources
-        WHERE modality='conversation' AND segment_id IS NOT NULL
-          AND julianday(created_at) <= (SELECT julianday(last_consolidation_at) FROM soul_state WHERE id=1)
+        SELECT r.user_id, r.soul_id, r.local_path FROM resources r
+        JOIN conversations c USING (user_id, soul_id, conversation_id)
+        WHERE r.modality='conversation' AND r.segment_id IS NOT NULL
+          AND r.conversation_id NOT LIKE 'import:%'
+          AND NOT EXISTS (SELECT 1 FROM json_each(c.pending_segment_ids) WHERE value=r.segment_id)
+          AND NOT EXISTS (SELECT 1 FROM json_each(c.import_state, '$.pending_segment_ids') WHERE value=r.segment_id)
+          AND julianday(r.created_at) <= (SELECT julianday(last_consolidation_at) FROM soul_state WHERE id=1)
     """):
         match = re.search(r"(\d{4}-\d{2}-\d{2})(?:_\d+)?\.json$", path)
         if uid and sid and match:
@@ -111,12 +115,19 @@ def _seed_atomic_spans(connection: sqlite3.Connection) -> None:
     )
 
 
+def _atomic_filing_review(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(category_items)")}
+    if columns and "atomic_pending" not in columns:
+        connection.execute("ALTER TABLE category_items ADD COLUMN atomic_pending BOOLEAN NOT NULL DEFAULT 0")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     ("2026-10-12-subconscious-insight", _rename_subconscious_insight),
     ("2026-10-12-prior-context-references", _expire_prior_context_prose),
     ("2026-12-24-separate-corrections", _separate_corrections),
     ("2026-12-25-forward-memory-links", _forward_memory_links),
     ("2026-12-25-atomic-reflection-spans", _seed_atomic_spans),
+    ("2026-12-25-atomic-filing-review", _atomic_filing_review),
 )
 
 

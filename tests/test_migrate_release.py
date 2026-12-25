@@ -239,11 +239,19 @@ def test_atomic_span_upgrade_uses_covered_days_not_save_dates():
         con.executescript("""
             CREATE TABLE soul_state(id, last_consolidation_at);
             INSERT INTO soul_state VALUES(1,'2026-05-23T10:00:00+00:00');
-            CREATE TABLE resources(user_id, soul_id, local_path, modality, segment_id, created_at);
+            CREATE TABLE conversations(user_id,soul_id,conversation_id,pending_segment_ids,import_state);
+            INSERT INTO conversations VALUES
+                ('u','a','chat:a','["3"]','{"pending_segment_ids":["4"]}'),
+                ('u','a','import:dm:old','[]',NULL),
+                ('u','b','chat:b','[]',NULL);
+            CREATE TABLE resources(user_id, soul_id, local_path, modality, segment_id, created_at, conversation_id);
             INSERT INTO resources VALUES
-                ('u','a','2026-05-01__2026-05-12_2.json','conversation','1','2026-05-23 09:10:00'),
-                ('u','a','2026-05-24.json','conversation','2','2026-05-24 12:00:00'),
-                ('u','b','2026-05-08.json','conversation','1','2026-05-23 09:10:00');
+                ('u','a','2026-05-01__2026-05-12_2.json','conversation','1','2026-05-23 09:10:00','chat:a'),
+                ('u','a','2026-05-24.json','conversation','2','2026-05-24 12:00:00','chat:a'),
+                ('u','a','2026-05-20.json','conversation','3','2026-05-23 09:20:00','chat:a'),
+                ('u','a','2026-05-21.json','conversation','4','2026-05-23 09:30:00','chat:a'),
+                ('u','a','2026-05-22.json','conversation','5','2026-05-23 09:40:00','import:dm:old'),
+                ('u','b','2026-05-08.json','conversation','3','2026-05-23 09:10:00','chat:b');
         """)
         migrate_release._seed_atomic_spans(con)
         assert dict(con.execute("SELECT soul_id,through_day FROM atomic_reflection_spans")) == {
@@ -252,3 +260,16 @@ def test_atomic_span_upgrade_uses_covered_days_not_save_dates():
         con.execute("UPDATE atomic_reflection_spans SET through_day='2026-05-31'")
         migrate_release._seed_atomic_spans(con)
         assert con.execute("SELECT min(through_day) FROM atomic_reflection_spans").fetchone()[0] == "2026-05-31"
+
+
+def test_atomic_filing_upgrade_preserves_independent_review():
+    with sqlite3.connect(":memory:") as con:
+        con.execute("CREATE TABLE category_items(id, reviewed_at)")
+        con.execute("INSERT INTO category_items VALUES (1, NULL), (2, '2025-01-01')")
+        migrate_release._atomic_filing_review(con)
+        assert con.execute("SELECT * FROM category_items ORDER BY id").fetchall() == [
+            (1, None, 0), (2, "2025-01-01", 0),
+        ]
+        con.execute("UPDATE category_items SET atomic_pending=1 WHERE id=2")
+        migrate_release._atomic_filing_review(con)
+        assert con.execute("SELECT atomic_pending FROM category_items WHERE id=2").fetchone() == (1,)

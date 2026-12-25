@@ -136,6 +136,44 @@ async def test_apimw_synthesis_and_old_only_selection_keep_current_change(tmp_pa
     assert prior.count(earlier.summary) == prior.count(keeper.summary) == 1 and later.summary not in prior
 
 
+@pytest.mark.asyncio
+async def test_folded_association_stays_with_story_in_synthesis_and_saved_replay(tmp_path, monkeypatch):
+    scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
+    cid = "chat:ferry"
+    svc = SavedBatchService.make_engine(scope)
+    earlier, other, later, seed = [
+        svc.database.memory_item_repo.create_item(
+            memory_type="episode", summary=text, embedding=[1., 0.], user_data=scope,
+        ) for text in ("Took the ferry", "Picked apples", "Walked home", "Lost the ticket")
+    ]
+    svc.database.triple_repo.add(Triple(subject_id=earlier.id, subject_kind="memory",
+        predicate="evolved_into", object_id=later.id, object_kind="memory"), user_data=scope)
+    items = [svc._model_dump_without_embeddings(item) for item in (earlier, other, later)]
+    items[0]["evolved_into"] = [items[2].copy()]
+    items[2]["shaped_by"] = {**svc._model_dump_without_embeddings(seed), "predicate": "caused_by"}
+    prompts = []
+
+    async def chat(prompt, **_kwargs):
+        prompts.append(prompt)
+        return '{"prior_context":["1","2","3"]}'
+
+    monkeypatch.setattr(svc, "chat", chat)
+    monkeypatch.setattr(main, "_require_soul_active", lambda *_args: None)
+    main._write_conversation_state(cid, **scope, updates={})
+    result, by_id, ids = await apimw._apimw_synthesize(
+        svc, combined_items=items, state_row={"intentions_active": []}, segment_text="Travel",
+        current_message_text="Where?", conversation_id=cid, scope=scope, **scope,
+    )
+    await apimw._apimw_persist(result_json=result, items_by_id=by_id, id_map=ids, conversation_id=cid, **scope)
+    selection = main._load_turn_state_and_soul_card(cid, **scope)[0]["prior_context"]
+    assert selection[2]["shaped_by"] == {"id": seed.id, "predicate": "caused_by"}
+    prior = apimw.render_prior_context(selection, svc=svc, scope=scope, procedural_db_path=tmp_path / "unused")
+    for text in (prompts[0], prior):
+        assert text.count("Walked home") == text.count("Lost the ticket") == 1
+        assert "Walked home\n    caused_by" in text
+        assert text.index("Lost the ticket") < text.index("Picked apples")
+
+
 def test_prior_context_normalizes_identifiers_without_mutating_input():
     from app.services.state import normalize_prior_context
     references = [{"id": " memory ", "shaped_by": {"id": " seed ", "predicate": " evokes "}},

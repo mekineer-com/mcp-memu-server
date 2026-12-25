@@ -527,6 +527,14 @@ async def test_weekly_edges_are_limited_to_full_supplied_memories(tmp_path, requ
         )
         for text in ("Older", "Newer", "The other account", "Wrong", "Copy")
     ]
+    snapshot = store.memory_item_repo.create_item(
+        memory_type="narrative_self", summary="Previous identity", embedding=[1.0, 0.0], user_data=scope,
+    )
+    with sqlite3.connect(path) as con:
+        con.row_factory = sqlite3.Row
+        assert not consolidation._active_context_items(
+            con, scope["soul_id"], scope["user_id"], [snapshot.id], [],
+        )
     for left, predicate, right in (
         (older, "parallels", newer), (wrong, "conflicts_with", newer),
         (newer, "conflicts_with", wrong), (wrong, "superseded_by", copy),
@@ -587,7 +595,7 @@ async def test_weekly_edges_are_limited_to_full_supplied_memories(tmp_path, requ
     assert store.triple_repo.resolved_memory_edges(["causes"], scope) == [(older.id, "causes", newer.id)]
     with sqlite_connect(path) as con:
         assert con.execute("SELECT valid_to IS NOT NULL FROM triples WHERE predicate='conflicts_with'").fetchall() == [(1,)]
-    assert set(store.memory_item_repo.list_items(scope)) == {older.id, newer.id, other.id}
+    assert set(store.memory_item_repo.list_items(scope)) == {older.id, newer.id, other.id, snapshot.id}
 
 
 @pytest.mark.asyncio
