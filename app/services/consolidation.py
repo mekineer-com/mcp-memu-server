@@ -33,6 +33,7 @@ from memu.prompts.consolidation import dossiers as dossiers_prompt
 from memu.prompts.consolidation import weekly as weekly_prompt
 
 from app.services.segment import (
+    _message_happened_at,
     build_segment_inputs,
     create_companion_memory,
     parse_segment_range,
@@ -720,6 +721,8 @@ def _build_consolidation_prompt_context(
         inputs["segment_inputs"],
         prior_context_memory_items,
     )
+    if inputs.get("atomic_memories"):
+        segment_groups = [*segment_groups, {"memory_summaries": inputs["atomic_memories"]}]
     segment_memory_items_text = _format_segment_memory_items_for_prompt(segment_groups, id_map)
     conflict_memories = _format_segment_memory_items_for_prompt(
         [{"memory_summaries": inputs.get("conflict_memories", [])}], id_map
@@ -1064,7 +1067,29 @@ ORDER BY created_at ASC, id ASC
                     all_prior_context_ids.extend(str(rid).strip() for rid in ids if str(rid).strip())
         except (sqlite3.Error, TypeError, ValueError, json.JSONDecodeError):
             log.error("consolidation: failed loading resource prior_context history", exc_info=True)
-        clean_ids = list(dict.fromkeys(all_prior_context_ids))
+        weekly_context: dict[str, Any] = {}
+        atomic_ids: set[str] = set()
+        if not historical:
+            # Atomic memories have no chat segment. Include edits only once, even
+            # when the original is also in a selected segment or prior context.
+            pending = con.execute(f"""
+                SELECT id, memory_ref, summary, memory_type, happened_at, created_at, updated_at, segment_id
+                FROM memory_items WHERE soul_id=? AND user_id=?
+                AND json_extract(extra, '$.atomic_pending') = 1 {_ACTIVE_MEMORY}
+                ORDER BY happened_at, memory_ref
+            """, (soul_id, user_id)).fetchall()
+            pending = [row for row in pending if row["segment_id"] not in excluded_segment_ids]
+            versions = {row["id"]: row["updated_at"] for row in pending}
+            atomic_ids = set(versions)
+            weekly_context["atomic_versions"] = versions
+            weekly_context["atomic_memories"] = _memory_summaries([
+                row for row in pending if row["segment_id"] not in selected_segment_ids
+            ])
+            weekly_context["through_day"] = max(
+                (when.date().isoformat() for msg in current_chat_messages if (when := _message_happened_at(msg))),
+                default=None,
+            )
+        clean_ids = [mid for mid in dict.fromkeys(all_prior_context_ids) if mid not in atomic_ids]
         prior_context_memory_items = _active_context_items(con, soul_id, user_id, clean_ids, excluded_segment_ids)
         if prior_context_memory_items:
             items_by_id = {item["id"]: item for item in prior_context_memory_items}
@@ -1097,11 +1122,10 @@ ORDER BY created_at ASC, id ASC
             for group in segment_inputs
             for item in group.get("memory_summaries") or []
             if isinstance(item, dict)
-        } | {str(item["id"]) for item in prior_context_memory_items}
-        weekly_context: dict[str, Any] = {}
+        } | {str(item["id"]) for item in prior_context_memory_items} | atomic_ids
         if not historical:
             if evidence_ids:
-                weekly_context = _weekly_connections(con, soul_id, user_id, evidence_ids, excluded_segment_ids)
+                weekly_context.update(_weekly_connections(con, soul_id, user_id, evidence_ids, excluded_segment_ids))
             # Weekly companions have a conversation, unlike self suggestions and
             # retired goals, but no explicit speaker ID, unlike annulments.
             if last_success_at:
@@ -1505,6 +1529,16 @@ INSERT INTO life_goals (
                     deps.conversation_state_row(con, conversation_id, **scope), con=con,
                 )
             else:
+                if through := inputs.get("through_day"):
+                    con.execute("""
+                        INSERT INTO atomic_reflection_spans(user_id, soul_id, through_day) VALUES (?, ?, ?)
+                        ON CONFLICT(user_id, soul_id) DO UPDATE SET through_day=max(through_day, excluded.through_day)
+                    """, (user_id, soul_id, through))
+                if versions := inputs.get("atomic_versions"):
+                    con.executemany("""
+                        UPDATE memory_items SET extra=json_remove(extra, '$.atomic_pending')
+                        WHERE user_id=? AND soul_id=? AND id=? AND updated_at=?
+                    """, [(user_id, soul_id, mid, stamp) for mid, stamp in versions.items()])
                 state_after, _ = deps.write_conversation_state(
                     conversation_id,
                     soul_id=soul_id,

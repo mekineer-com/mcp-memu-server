@@ -38,7 +38,7 @@ mcp-memu-server/
 ├── app/services/soul_summaries.py # SQL-only summary writes; shared journal finishing after caller commit
 ├── app/services/soul_state.py # Shared Soul state, durable Memorize failure and common activity-pause predicate
 ├── run.py                   # Entry point: config load, sys.path setup, single-instance pid guard, uvicorn start
-├── migrate_release.py       # Explicit, rerunnable release migrations; subconscious identifier rename and one-time expiration of legacy queued Prior Context prose
+├── migrate_release.py       # Per-Soul release migrations, including correction separation, forward links and the Atomic reflection cutoff
 ├── _archive/database-tools/ # Historical one-time tools; not part of runtime or active tests
 ├── config.json              # Runtime config (llm, storage, listen, dossier policy, memu path)
 ├── config.example.json      # Minimal installable template
@@ -106,6 +106,7 @@ mcp-memu-server/
 | `/integration/atomic/chat_profile` | GET | Scoped `api`/`claude_code` profile with required usable capacity; API settings include credentials (do not log). CLI metadata includes `admission_error` (empty when ready), without API settings. Helper refusal is enforced at model admission, not reads or saved-recap publication. Paused Soul returns 409. |
 | `/integration/atomic/prompt_log` | POST | Atomic prompt-log sink (writes to `mcp-memu-server.log` when `debug.log_prompts` enabled) |
 | `/integration/atomic/atoms` | GET | Paginated atom list with canonical dossier metadata; `category_id`/`tag_id` filter, `cursor` pagination |
+| `/integration/atomic/memory-links` | POST | Add/remove a directed or symmetric memory link by numeric references. Scoped by user and Soul; exact memory reads return `memory_links`. |
 | `/integration/atomic/memories` | POST | Gated human creation: body `user_id`, `soul_id`, `text`, optional `day` (YYYY-MM-DD, today or earlier); saves approved knowledge |
 | `/integration/atomic/memories/from-chat` | POST | Same gate and trusted scope/text, plus required `memory_type` (profile, behavior, social, knowledge, episode), optional `source_role` (soul, user, peer, entity, environment), and optional `day` for all five types. Saves pending; returns the committed node with canonical `id` and stable `memory_ref`. Atomic owns replay and change publication. |
 | `/integration/atomic/tags` | GET | Category/tag list with kind, activity state, and counts |
@@ -207,7 +208,7 @@ the resulting instruction through token renewal; six tools and protocol stay unc
 | `app/config.py` | `load_config()` (also drops retired model-mapping fields and moves the retired Gemini 2.5 Iris model to `gemini-3.8-live`, keeping a `config.json*.orig` backup), `save_config()`, `mask_config()`, `normalize_model_mappings()`, `merge_model_config()`, operation-specific profile selection, storage path normalization, sqlite DSN scoping |
 | `app/db.py` | `sqlite_ensure_*()`, `sqlite_connect()`, `json_to_db()`, `json_from_db()`, table column introspection |
 | `app/services/consolidation.py` | Shared coordinator: Resource-owned chronological evidence → reusable read-only prompt preparation → committed dossier checkpoint → anchors and, for ordinary runs, weekly reflection → caller-owned final transaction. Ordinary cadence is time OR full-prompt size, reserving one average span; every eligible ordinary run consumes one whole captured set. Historical mode selects capacity-bounded import prefixes without weekly effects or ordinary clock updates; anchors retain whole-life context. Main supplies mode-aware running claims/lock/history callbacks; cache/journals finish after commit. Echo invokes the historical pipeline; its launcher workflow remains unfinished. |
-| `app/services/graph_edges.py` | Edge normalization + write/invalidate helpers (`caused_by`, `evokes`, `conflicts_with`, `parallels`, `shaped_by`) |
+| `app/services/graph_edges.py` | Edge normalization + write/invalidate helpers (`causes`, `evokes`, `conflicts_with`, `parallels`, `shapes`) |
 | `app/services/activity_messages.py` | `activity_messages` scoped-SQLite table for synthetic self-DM activity recaps (`My Activities:`); accepts a caller-owned transaction for Atomic End |
 | `app/services/whatsapp_outbounds.py` | `whatsapp_pending_outbounds` scoped-SQLite queue for WhatsApp replies/attachments |
 | `app/services/mentra_routes.py` | Keyless private-network Mentra boundary: private-network discovery/session work, always-readable status, sitting-scoped lease lifecycle, bootstrap/token mint, non-blocking recall, transcript append/ack, and durable image snapshot/finalize. Image finalize stays unavailable until Gemini embedding config and DB profile are both active. |

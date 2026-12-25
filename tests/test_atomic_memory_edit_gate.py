@@ -44,6 +44,7 @@ async def test_running_memory_work_refuses_every_atomic_mutation(gate, monkeypat
         ("PATCH", "/soul-summary/narrative_self"), ("POST", "/soul-summary/narrative_self/approve"),
         ("POST", "/integration/atomic/memories"), ("POST", "/integration/atomic/entities"),
         ("POST", "/integration/atomic/memories/from-chat"),
+        ("POST", "/integration/atomic/memory-links"),
         ("PATCH", "/integration/atomic/entities/e1"), ("DELETE", "/integration/atomic/entities/e1"),
         ("POST", "/integration/atomic/entities/e1/merge"), ("POST", "/integration/atomic/entities/e1/ignore"),
         ("POST", "/integration/atomic/entities/e1/restore"),

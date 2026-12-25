@@ -17,7 +17,7 @@ from memu.database.models import Triple
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("predicate", ["evokes", "causes", "shapes", "evoked_by"])
+@pytest.mark.parametrize("predicate", ["evokes", "causes", "caused_by", "shapes", "shaped_by", "evoked_by"])
 async def test_prior_context_renders_current_scoped_rows_without_consuming_selection(tmp_path, monkeypatch, predicate):
     scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
     cid = "chat:prior-context"

@@ -733,7 +733,7 @@ def test_format_relative_time_label_uses_weekdays_for_near_future() -> None:
     assert format_relative_time_label("2026-04-22T12:00:00Z", now=now) == "in 2 weeks"
 
 
-@pytest.mark.parametrize("predicate", ["shaped_by", "causes", "shapes", "evoked_by"])
+@pytest.mark.parametrize("predicate", ["shaped_by", "causes", "caused_by", "shapes", "evoked_by"])
 @pytest.mark.parametrize("include_seed", [False, True])
 def test_build_turn_prompt_renders_shaped_by_as_nested_child(predicate, include_seed) -> None:
     prompt = build_turn_prompt(

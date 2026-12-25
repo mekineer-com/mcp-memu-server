@@ -291,6 +291,12 @@ file and checks the segment's exact row count. Missing/ambiguous/unreadable
 ownership fails rather than silently dropping evidence. It uses active selected
 memories and Resource-owned prior context, not mutable current retrieval history.
 
+Ordinary runs also include current Atomic memories, filed or not, once per ID.
+Atomic saves compare the experience day with the last covered day, not the
+time the job ran. A historical repair alone does not reopen a dossier.
+Only the final commit advances the covered day and consumes captured
+`atomic_pending` versions. No synthetic chat segments or separate schedule.
+
 `_run_consolidation_pipeline_once` retains captured supporting blocks and may add
 fresh cross-conversation context. Fresh Mem-off tails use the same bounded
 renderer after unpaid time/size admission; already captured raw rows are excluded

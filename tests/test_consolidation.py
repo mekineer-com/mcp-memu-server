@@ -506,6 +506,7 @@ async def test_short_embedding_response_fails_before_anchor_apply() -> None:
 
 @pytest.mark.asyncio
 async def test_weekly_edges_are_limited_to_full_supplied_memories(tmp_path, request) -> None:
+    from migrate_release import _forward_memory_links
     from memu.database.models import Triple
 
     class EdgeScope(BaseModel):
@@ -529,12 +530,16 @@ async def test_weekly_edges_are_limited_to_full_supplied_memories(tmp_path, requ
     for left, predicate, right in (
         (older, "parallels", newer), (wrong, "conflicts_with", newer),
         (newer, "conflicts_with", wrong), (wrong, "superseded_by", copy),
+        (wrong, "shaped_by", older), (newer, "caused_by", older),
     ):
         store.triple_repo.add(Triple(
             subject_id=left.id, subject_kind="memory", predicate=predicate,
             object_id=right.id, object_kind="memory", source_memory_id=left.id,
         ), user_data=scope)
     store.memory_item_repo.update_item(item_id=copy.id, merged_into=other.id)
+    with sqlite3.connect(path) as con:
+        _forward_memory_links(con)
+    before_removal = datetime.now(UTC)
     svc = _DossierContextService()
     original_chat = svc.chat
 
@@ -544,7 +549,9 @@ async def test_weekly_edges_are_limited_to_full_supplied_memories(tmp_path, requ
             svc.prompts.append(prompt)
             return """<weekly_reflection><intentions/><edges><edge>
 <subject_id>[M1]</subject_id><predicate>parallels</predicate><object_id>[M2]</object_id><confidence>0.8</confidence>
+</edge><edge><subject_id>[M1]</subject_id><predicate>shapes</predicate><object_id>[M2]</object_id>
 </edge><invalidate><subject_id>[M3]</subject_id><predicate>conflicts_with</predicate><object_id>[M2]</object_id>
+</invalidate><invalidate><subject_id>[M1]</subject_id><predicate>shapes</predicate><object_id>[M3]</object_id>
 </invalidate></edges><companion_memory>I noticed the echo.</companion_memory></weekly_reflection>"""
         return await original_chat(prompt, **kwargs)
 
@@ -566,11 +573,18 @@ async def test_weekly_edges_are_limited_to_full_supplied_memories(tmp_path, requ
     assert out["edges"] == [{
         "subject_id": older.id, "predicate": "parallels",
         "object_id": newer.id, "confidence": 0.8,
-    }]
+    }, {"subject_id": older.id, "predicate": "shapes", "object_id": newer.id}]
+    assert "[M1] causes [M2]" in svc.prompts[-1]
+    assert "[M1] shapes [M3]" in svc.prompts[-1]
     assert any(pair in svc.prompts[-1] for pair in ("[M1] parallels [M2]", "[M2] parallels [M1]"))
     assert any(pair in svc.prompts[-1] for pair in ("[M2] conflicts_with [M3]", "[M3] conflicts_with [M2]"))
     assert "The other account" in svc.prompts[-1] and "The other account" not in svc.prompts[0]
-    assert consolidation.invalidate_memory_edges(store.triple_repo, out["edge_invalidations"], scope=scope) == 1
+    assert consolidation.invalidate_memory_edges(store.triple_repo, out["edge_invalidations"], scope=scope) == 2
+    assert store.triple_repo.resolved_memory_edges(["shapes"], scope) == []
+    assert store.triple_repo.resolved_memory_edges(["shapes"], scope, as_of=before_removal) == [
+        (older.id, "shapes", wrong.id)
+    ]
+    assert store.triple_repo.resolved_memory_edges(["causes"], scope) == [(older.id, "causes", newer.id)]
     with sqlite_connect(path) as con:
         assert con.execute("SELECT valid_to IS NOT NULL FROM triples WHERE predicate='conflicts_with'").fetchall() == [(1,)]
     assert set(store.memory_item_repo.list_items(scope)) == {older.id, newer.id, other.id}
@@ -599,6 +613,16 @@ async def test_weekly_edge_outside_supplied_evidence_fails_before_anchor_apply()
             svc, inputs=inputs, soul_id="TestSoul", user_id="TestUser"
         )
     assert not [call for call in svc.calls if call[0] == "prepare_anchor"]
+
+
+@pytest.mark.parametrize("predicate", ["caused_by", "shaped_by"])
+def test_weekly_rejects_inverse_labels_as_authored_predicates(predicate):
+    with pytest.raises(ValueError, match="Invalid edge predicate"):
+        _parse_weekly_reflection_xml(
+            "<weekly_reflection><intentions/><edges><edge><subject_id>[M1]</subject_id>"
+            f"<predicate>{predicate}</predicate><object_id>[M2]</object_id></edge></edges>"
+            "<companion_memory>Present.</companion_memory></weekly_reflection>"
+        )
 
 
 def test_weekly_reflection_requires_complete_intention_list() -> None:
@@ -808,7 +832,7 @@ def test_remap_edges_with_memory_ids_accepts_exact_prompt_refs() -> None:
 
 
 def test_remap_edges_with_memory_ids_rejects_unreviewed_raw_ids() -> None:
-    payload = [{"subject_id": "deadbeef", "predicate": "shaped_by", "object_id": "cafebabe"}]
+    payload = [{"subject_id": "cafebabe", "predicate": "shapes", "object_id": "deadbeef"}]
     mapped = _remap_edges_with_memory_ids(payload, id_map={}, include_confidence=False)
     assert mapped == []
 
@@ -986,7 +1010,8 @@ def test_gather_consolidation_inputs_collects_all_pending_conversations(tmp_path
 CREATE TABLE memory_items (
     id TEXT, memory_ref INTEGER, summary TEXT, memory_type TEXT,
     happened_at DATETIME, created_at DATETIME, soul_id TEXT, user_id TEXT,
-    conversation_id TEXT, segment_id TEXT, merged_into TEXT, source_role TEXT, speaker_id TEXT
+    conversation_id TEXT, segment_id TEXT, merged_into TEXT, source_role TEXT, speaker_id TEXT,
+    extra JSON, updated_at DATETIME
 );
 CREATE TABLE triples (
     subject_id TEXT, predicate TEXT, object_id TEXT, valid_to DATETIME,
@@ -1728,6 +1753,74 @@ CREATE TABLE resources (
         assert current["pending_segment_ids"] == ["ordinary-next"]
         record = current["import_state"]
         assert record == broken  # The import caller owns failure reporting.
+
+
+def test_atomic_memories_join_normal_reflection_once_without_a_fake_segment(tmp_path, request):
+    class Scope(BaseModel):
+        user_id: str
+        soul_id: str
+
+    path = tmp_path / "test.db"
+    scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
+    svc = MemoryService(database_config={"metadata_store": {"provider": "sqlite", "dsn": f"sqlite:///{path}"}},
+                        user_config={"model": Scope})
+    store = svc.database
+    request.addfinalizer(store.close)
+    deps = replace(_make_consolidation_deps(path, tmp_path), find_chat_dir_for_conversation=lambda *_: tmp_path)
+    cid, sid = "conv-a", "conv-a:0-0"
+    args = {"conversation_id": cid, **scope}
+    file = tmp_path / "segments" / "chat.json"
+    file.parent.mkdir()
+    file.write_text(json.dumps([{"role": "user", "content": "A day", "source_day": "2025-05-12"}]))
+    store.resource_repo.create_resource(url=str(file), local_path=str(file), modality="conversation",
+        caption=None, embedding=None, user_data=scope, conversation_id=cid, segment_id=sid)
+    deps.write_conversation_state(cid, **scope, updates={"pending_segment_ids": [sid]})
+
+    def save(label, day):
+        return store.memory_item_repo.create_item(
+            memory_type="knowledge", summary=label, user_data=scope, embedding=[1.0],
+            happened_at=datetime(2025, 5, day), extra={"atomic_pending": True, "other": "keep"},
+        )
+
+    first = save("Unfiled discovery", 11)
+    filed = save("Filed discovery", 12)
+    category = store.memory_category_repo.get_or_create_category(
+        name="Workshop", description="Projects", kind="topic", embedding=[1.0], user_data=scope,
+    )
+    store.category_item_repo.link_item_category(filed.id, category.id, scope)
+    store.memory_item_repo.create_item(memory_type="knowledge", summary="Old repair", user_data=scope,
+                                       embedding=[1.0], happened_at=datetime(2020, 1, 1))
+
+    def gather():
+        result = gather_consolidation_inputs(deps, **args, force=True)
+        result["state"] = {**_inputs()["state"], **result["state"]}
+        assert [s["segment_id"] for s in result["segment_inputs"]] == [sid]
+        context = consolidation._build_consolidation_prompt_context(
+            {**result, "all_chat_history": "A day"}, soul_id=scope["soul_id"],
+        )
+        assert "Old repair" not in context["segment_memory_items"]
+        return result, context["segment_memory_items"]
+
+    inputs, rendered = gather()
+    assert rendered.count("Unfiled discovery") == rendered.count("Filed discovery") == 1
+    assert f"[M{first.memory_ref}]" in rendered
+    with sqlite_connect(path) as con:
+        con.execute("CREATE TRIGGER abort_apply BEFORE UPDATE OF pending_segment_ids ON conversations "
+                    "BEGIN SELECT RAISE(ABORT, 'failed commit'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="failed commit"):
+        write_consolidation_outputs(deps, svc, inputs=inputs, llm_results=_base_llm_results(), **args)
+    with sqlite_connect(path) as con:
+        con.execute("DROP TRIGGER abort_apply")
+    inputs, retried = gather()
+    assert retried == rendered
+    save("Late discovery", 13)
+    write_consolidation_outputs(deps, svc, inputs=inputs, llm_results=_base_llm_results(), **args)
+    assert store.memory_item_repo.get_item(first.id).extra == {"other": "keep"}
+    with sqlite_connect(path) as con:
+        assert con.execute("SELECT through_day FROM atomic_reflection_spans").fetchone()[0] == "2025-05-12"
+    deps.write_conversation_state(cid, **scope, updates={"pending_segment_ids": [sid]})
+    _, next_run = gather()
+    assert "Late discovery" in next_run and "Unfiled discovery" not in next_run and "Filed discovery" not in next_run
 
 
 def _make_consolidation_deps(db_path: Path, tmp_dir: Path) -> ConsolidationDeps:

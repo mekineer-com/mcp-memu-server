@@ -11,23 +11,57 @@ def test_only_legacy_corrections_change_predicate(tmp_path, monkeypatch):
     monkeypatch.setattr(migrate_release, "_initialize_schema", lambda *_args: None)
     with sqlite3.connect(database) as con:
         con.execute("CREATE TABLE memory_items (id TEXT, memory_type TEXT, extra JSON)")
-        con.execute("CREATE TABLE triples (subject_id TEXT, subject_kind TEXT, predicate TEXT, properties JSON)")
+        con.execute("CREATE TABLE triples (subject_id TEXT, subject_kind TEXT, predicate TEXT, properties JSON, "
+                    "object_id TEXT, object_kind TEXT)")
         con.executemany("INSERT INTO memory_items VALUES (?, ?, '{}')", [
-            ("mistake", "knowledge"), ("growth", "narrative_self"), ("change", "profile"),
+            ("mistake", "knowledge"), ("growth", "narrative_self"), ("change", "profile"), ("repair", "profile"),
         ])
-        con.executemany("INSERT INTO triples VALUES (?, 'memory', 'evolved_into', ?)", [
-            ("mistake", None), ("growth", "{}"), ("change", '{"source":"compare"}'),
+        con.executemany("INSERT INTO triples VALUES (?, 'memory', 'evolved_into', ?, 'next', 'memory')", [
+            ("mistake", None), ("growth", "{}"), ("change", '{"source":"compare"}'), ("repair", '{"source":"atomic"}'),
         ])
     migrate_release.migrate_database(database, "fictional-profile")
     with sqlite3.connect(database) as con:
-        con.execute("INSERT INTO triples VALUES ('later', 'memory', 'evolved_into', '{}')")
+        con.execute("INSERT INTO triples VALUES ('later', 'memory', 'evolved_into', '{}', 'next', 'memory')")
         con.execute("INSERT INTO memory_items VALUES ('later', 'profile', '{}')")
     migrate_release.migrate_database(database, "fictional-profile")
     with sqlite3.connect(database) as con:
         assert dict(con.execute("SELECT subject_id, predicate FROM triples")) == {
             "mistake": "superseded_by", "growth": "evolved_into",
-            "change": "evolved_into", "later": "evolved_into",
+            "change": "evolved_into", "repair": "evolved_into", "later": "evolved_into",
         }
+
+
+def test_forward_links_upgrade_preserves_history_after_correction_upgrade(tmp_path, monkeypatch):
+    database = tmp_path / "FictionalSoul.db"
+    monkeypatch.setattr(migrate_release, "_initialize_schema", lambda *_args: None)
+    with sqlite3.connect(database) as con:
+        con.execute("CREATE TABLE memory_items (id TEXT, memory_type TEXT, extra JSON)")
+        con.execute("""CREATE TABLE triples (
+            id TEXT, subject_id TEXT, predicate TEXT, object_id TEXT, subject_kind TEXT, object_kind TEXT,
+            source_memory_id TEXT, properties JSON, confidence REAL, valid_from TEXT, valid_to TEXT
+        )""")
+        con.executemany("""INSERT INTO triples VALUES (?, 'outcome', ?, 'origin', ?, ?,
+            'outcome', '{"source":"weekly"}', 0.8, '2025-04-01', ?)""", [
+            ("a", "caused_by", "memory", "memory", None),
+            ("b", "shaped_by", "memory", "memory", "2025-05-01"),
+            ("c", "caused_by", "memory", "entity", None),
+            ("d", "shaped_by", "entity", "memory", None),
+            ("e", "evokes", "memory", "memory", None),
+            ("f", "causes", "memory", "memory", None),
+        ])
+        before = con.execute("SELECT * FROM triples ORDER BY id").fetchall()
+    migrate_release.migrate_database(database, "fictional-profile", migrations=(
+        ("2026-12-24-separate-corrections", migrate_release._separate_corrections),
+    ))
+    expected = [
+        ("a", "origin", "causes", "outcome", *before[0][4:]),
+        ("b", "origin", "shapes", "outcome", *before[1][4:]),
+        *before[2:],
+    ]
+    for _ in range(2):
+        migrate_release.migrate_database(database, "fictional-profile")
+        with sqlite3.connect(database) as con:
+            assert con.execute("SELECT * FROM triples ORDER BY id").fetchall() == expected
 
 
 def test_prior_context_upgrade_expires_only_legacy_queue_and_preserves_evidence(tmp_path, monkeypatch):
@@ -198,3 +232,23 @@ def test_release_migration_hides_failed_soul_filename(tmp_path, monkeypatch):
         migrate_release.main()
 
     assert str(error.value) == "Soul database migration failed"
+
+
+def test_atomic_span_upgrade_uses_covered_days_not_save_dates():
+    with sqlite3.connect(":memory:") as con:
+        con.executescript("""
+            CREATE TABLE soul_state(id, last_consolidation_at);
+            INSERT INTO soul_state VALUES(1,'2026-05-23T10:00:00+00:00');
+            CREATE TABLE resources(user_id, soul_id, local_path, modality, segment_id, created_at);
+            INSERT INTO resources VALUES
+                ('u','a','2026-05-01__2026-05-12_2.json','conversation','1','2026-05-23 09:10:00'),
+                ('u','a','2026-05-24.json','conversation','2','2026-05-24 12:00:00'),
+                ('u','b','2026-05-08.json','conversation','1','2026-05-23 09:10:00');
+        """)
+        migrate_release._seed_atomic_spans(con)
+        assert dict(con.execute("SELECT soul_id,through_day FROM atomic_reflection_spans")) == {
+            "a": "2026-05-12", "b": "2026-05-08",
+        }
+        con.execute("UPDATE atomic_reflection_spans SET through_day='2026-05-31'")
+        migrate_release._seed_atomic_spans(con)
+        assert con.execute("SELECT min(through_day) FROM atomic_reflection_spans").fetchone()[0] == "2026-05-31"

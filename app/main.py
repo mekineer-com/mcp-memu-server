@@ -889,7 +889,7 @@ async def _trace_requests(request: Request, call_next):
         if request.method in {"POST", "PUT", "PATCH", "DELETE"} and (
             path.startswith(("/memory/", "/category/", "/soul-summary/",
                              "/integration/atomic/entities/", "/integration/atomic/memories/"))
-            or path in {"/integration/atomic/entities", "/integration/atomic/memories"}
+            or path in {"/integration/atomic/entities", "/integration/atomic/memories", "/integration/atomic/memory-links"}
             or soul_write is not None
         ):
             scope = request.query_params

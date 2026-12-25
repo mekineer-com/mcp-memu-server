@@ -13,7 +13,7 @@ from typing import Any
 
 from memu.database.models import Triple
 
-ALLOWED_EDGE_PREDICATES = {"caused_by", "evokes", "conflicts_with", "parallels", "shaped_by"}
+ALLOWED_EDGE_PREDICATES = {"causes", "evokes", "conflicts_with", "parallels", "shapes"}
 
 
 def write_memory_edges(triple_repo: Any, payload: Any, *, scope: Mapping[str, Any], session: Any | None = None) -> int:

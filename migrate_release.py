@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
@@ -17,7 +18,7 @@ from app.config import (
     sqlite_dsn_from_path,
     sqlite_file_from_dsn,
 )
-from memu.database.sqlite.sqlite import SQLiteStore
+from memu.database.sqlite.sqlite import ATOMIC_SPANS_SCHEMA, SQLiteStore
 from app.db import json_to_db
 from app.services.state import normalize_prior_context
 
@@ -67,19 +68,55 @@ def _expire_prior_context_prose(connection: sqlite3.Connection) -> None:
 def _separate_corrections(connection: sqlite3.Connection) -> None:
     if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='triples'").fetchone():
         return
-    # A newly created Soul may have used Compare before its first release upgrade.
+    # New Souls can already have Compare and Atomic progressions before their first upgrade.
     connection.execute("""
 UPDATE triples SET predicate = 'superseded_by'
 WHERE predicate = 'evolved_into' AND subject_kind = 'memory'
-  AND json_extract(properties, '$.source') IS NOT 'compare'
+  AND coalesce(json_extract(properties, '$.source'), '') NOT IN ('compare', 'atomic')
   AND subject_id IN (SELECT id FROM memory_items WHERE memory_type != 'narrative_self')
 """)
+
+
+def _forward_memory_links(connection: sqlite3.Connection) -> None:
+    if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='triples'").fetchone():
+        return
+    connection.execute("""
+UPDATE triples
+SET subject_id = object_id, object_id = subject_id,
+    predicate = CASE predicate WHEN 'caused_by' THEN 'causes' WHEN 'shaped_by' THEN 'shapes' END
+WHERE subject_kind = 'memory' AND object_kind = 'memory'
+  AND predicate IN ('caused_by', 'shaped_by')
+""")
+
+
+def _seed_atomic_spans(connection: sqlite3.Connection) -> None:
+    connection.execute(ATOMIC_SPANS_SCHEMA)
+    if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='resources'").fetchone():
+        return
+    if "last_consolidation_at" not in {row[1] for row in connection.execute("PRAGMA table_info(soul_state)")}:
+        return
+    # Older releases recorded the covered dates in segment filenames, not the run clock.
+    days: dict[tuple[str, str], str] = {}
+    for uid, sid, path in connection.execute("""
+        SELECT user_id, soul_id, local_path FROM resources
+        WHERE modality='conversation' AND segment_id IS NOT NULL
+          AND julianday(created_at) <= (SELECT julianday(last_consolidation_at) FROM soul_state WHERE id=1)
+    """):
+        match = re.search(r"(\d{4}-\d{2}-\d{2})(?:_\d+)?\.json$", path)
+        if uid and sid and match:
+            days[uid, sid] = max(days.get((uid, sid), ""), match[1])
+    connection.executemany(
+        "INSERT OR IGNORE INTO atomic_reflection_spans VALUES (?, ?, ?)",
+        [(uid, sid, day) for (uid, sid), day in days.items()],
+    )
 
 
 MIGRATIONS: tuple[Migration, ...] = (
     ("2026-10-12-subconscious-insight", _rename_subconscious_insight),
     ("2026-10-12-prior-context-references", _expire_prior_context_prose),
     ("2026-12-24-separate-corrections", _separate_corrections),
+    ("2026-12-25-forward-memory-links", _forward_memory_links),
+    ("2026-12-25-atomic-reflection-spans", _seed_atomic_spans),
 )
 
 
