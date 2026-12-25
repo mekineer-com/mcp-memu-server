@@ -234,6 +234,28 @@ def test_release_migration_hides_failed_soul_filename(tmp_path, monkeypatch):
     assert str(error.value) == "Soul database migration failed"
 
 
+@pytest.mark.parametrize("conversations", [False, True])
+def test_atomic_span_upgrade_before_import_state(conversations):
+    with sqlite3.connect(":memory:") as con:
+        con.executescript("""
+            CREATE TABLE soul_state(id, last_consolidation_at);
+            INSERT INTO soul_state VALUES(1,'2026-05-23T10:00:00+00:00');
+            CREATE TABLE resources(user_id, soul_id, local_path, modality, segment_id, created_at, conversation_id);
+            INSERT INTO resources VALUES
+                ('u','a','2026-05-12.json','conversation','1','2026-05-23 09:10:00','chat:a'),
+                ('u','a','2026-05-20.json','conversation','2','2026-05-23 09:20:00','chat:a');
+        """)
+        if conversations:
+            con.executescript("""
+                CREATE TABLE conversations(user_id,soul_id,conversation_id,pending_segment_ids);
+                INSERT INTO conversations VALUES ('u','a','chat:a','["2"]');
+            """)
+        migrate_release._seed_atomic_spans(con)
+        assert con.execute("SELECT through_day FROM atomic_reflection_spans").fetchall() == (
+            [("2026-05-12",)] if conversations else []
+        )
+
+
 def test_atomic_span_upgrade_uses_covered_days_not_save_dates():
     with sqlite3.connect(":memory:") as con:
         con.executescript("""

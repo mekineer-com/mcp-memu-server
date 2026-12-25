@@ -19,7 +19,7 @@ from app.config import (
     sqlite_file_from_dsn,
 )
 from memu.database.sqlite.sqlite import ATOMIC_SPANS_SCHEMA, SQLiteStore
-from app.db import json_to_db
+from app.db import json_to_db, sqlite_table_columns
 from app.services.state import normalize_prior_context
 
 
@@ -93,19 +93,22 @@ def _seed_atomic_spans(connection: sqlite3.Connection) -> None:
     connection.execute(ATOMIC_SPANS_SCHEMA)
     if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='resources'").fetchone():
         return
-    if "last_consolidation_at" not in {row[1] for row in connection.execute("PRAGMA table_info(soul_state)")}:
+    columns = sqlite_table_columns(connection, "conversations")
+    if "pending_segment_ids" not in columns or "last_consolidation_at" not in sqlite_table_columns(connection, "soul_state"):
         return
     # Older releases recorded the covered dates in segment filenames, not the run clock.
     days: dict[tuple[str, str], str] = {}
-    for uid, sid, path in connection.execute("""
+    sql = """
         SELECT r.user_id, r.soul_id, r.local_path FROM resources r
         JOIN conversations c USING (user_id, soul_id, conversation_id)
         WHERE r.modality='conversation' AND r.segment_id IS NOT NULL
           AND r.conversation_id NOT LIKE 'import:%'
           AND NOT EXISTS (SELECT 1 FROM json_each(c.pending_segment_ids) WHERE value=r.segment_id)
-          AND NOT EXISTS (SELECT 1 FROM json_each(c.import_state, '$.pending_segment_ids') WHERE value=r.segment_id)
           AND julianday(r.created_at) <= (SELECT julianday(last_consolidation_at) FROM soul_state WHERE id=1)
-    """):
+    """
+    if "import_state" in columns:
+        sql += " AND NOT EXISTS (SELECT 1 FROM json_each(c.import_state, '$.pending_segment_ids') WHERE value=r.segment_id)"
+    for uid, sid, path in connection.execute(sql):
         match = re.search(r"(\d{4}-\d{2}-\d{2})(?:_\d+)?\.json$", path)
         if uid and sid and match:
             days[uid, sid] = max(days.get((uid, sid), ""), match[1])
