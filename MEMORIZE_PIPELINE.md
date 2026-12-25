@@ -201,7 +201,7 @@ rejecting conflicting alias choices. Group-key normalization is preserved;
 groups do not walk person mappings. Captured Retry filing policy is unchanged.
 
 - **Primary / Mem-on:** `memorize_chat=True`; message-by-message evidence after
-  the digest checkpoint, used for extraction provenance and allowed source days.
+  the digest checkpoint, used for extraction provenance and the latest allowed day.
 - **Mem-off:** `memorize_chat=False`; existing rolling prose plus a bounded new
   tail supplies supporting context, not independent primary extraction evidence.
   WhatsApp `full`/`listen_only` can each be Mem-on or Mem-off; `excluded` sources
@@ -238,8 +238,10 @@ segment job; other conversation calls can produce several sequential units.
 
 `memorize_segments_batch` separates primary/background rows, renders supporting
 context once, routes episodes (`_route_segment`), selects dossier context and
-extracts applicable memory types. Dates are validated against selected **primary**
-source days, not broadened by background-only dates. The default type registry is
+extracts applicable memory types. Chat experiences can predate the first message
+but cannot be later than the last **primary** day. If the selected day has no
+message, save the calendar day at local midnight. Photos retain their capture
+day. The default type registry is
 `src/memu/prompts/memory_type/__init__.py`; speaker attribution is in
 `memorize_speakers.py`. Preparation/model work is not the primary commit.
 `memorize_parsing._parse_memory_type_response_xml` preserves literal less-than
@@ -294,6 +296,8 @@ memories and Resource-owned prior context, not mutable current retrieval history
 Ordinary runs also include current Atomic memories, filed or not, once per ID.
 Atomic saves compare the experience day with the last covered day, not the
 time the job ran. A historical repair alone does not reopen a dossier.
+The filing's `atomic_pending` flag is separate from its review clock, so
+redating a memory can't dismiss a pending merge or later development.
 Only the final commit advances the covered day and consumes captured
 `atomic_pending` versions. No synthetic chat segments or separate schedule.
 
