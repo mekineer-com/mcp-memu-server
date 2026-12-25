@@ -786,6 +786,16 @@ def test_turn_shows_one_dated_change_and_previous_identity() -> None:
     assert "[narrative_self]" not in prompt and "I wrote." not in prompt
 
 
+def test_ordinary_hit_points_to_update_in_dossier_without_repeating_it():
+    context = render_retrieve_context({
+        "categories": [{"name": "Home", "summary": "### Memories since my last revision\n[M17] I moved to Vale."}],
+        "items": [{"id": "old", "memory_type": "profile", "summary": "I live in Bay",
+                   "evolved_into": [{"id": "new", "memory_ref": 17}]}],
+    })
+    assert "I live in Bay evolved_into [M17]" in context
+    assert context.count("I moved to Vale") == 1
+
+
 def test_change_branches_are_not_a_sequence() -> None:
     root, first, second = [
         {"id": mid, "memory_type": "knowledge", "summary": name, "happened_at": "2026-01-01"}

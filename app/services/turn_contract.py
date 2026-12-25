@@ -336,6 +336,8 @@ def format_memory_changes(
     lines = {mid: "" for mid in later_ids}
 
     def dated(item: dict[str, Any]) -> str:
+        if "summary" not in item and item.get("memory_ref"):
+            return f"[M{item['memory_ref']}]"
         number = (numbers or {}).get(item["id"])
         prefix = f"[{number}] " if number else ""
         summary = " ".join(item["summary"].splitlines())
